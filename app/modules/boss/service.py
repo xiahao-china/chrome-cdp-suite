@@ -348,7 +348,12 @@ class BossService:
         # 1. 有 security_id 时优先走 /wapi/zpgeek/job/card.json（贴近网页真实点击）
         if security_id:
             try:
-                raw_card = await self.driver.fetch_job_card(security_id, lid)
+                try:
+                    raw_card = await self.driver.fetch_job_card(
+                        security_id, lid, encrypt_job_id=encrypt_job_id
+                    )
+                except TypeError:
+                    raw_card = await self.driver.fetch_job_card(security_id, lid)
                 zp_data = field_dict(raw_card, "zpData")
                 detail_dict = parse_job_card_payload(
                     zp_data,

@@ -50,10 +50,11 @@ _RISK_DOM_EXPR = r"""
 
 _EXTRACT_SEARCH_DOM_JS = r"""
 () => {
-    const cards = Array.from(document.querySelectorAll('.job-card-wrapper, li.job-card-wrap'));
+    const cardSel = '.job-card-box, .job-card-wrapper, li.job-card-wrap';
+    const cards = Array.from(document.querySelectorAll(cardSel));
     const items = [];
     for (const card of cards) {
-        const linkEl = card.querySelector('a.job-card-left, a[href*="/job_detail/"]');
+        const linkEl = card.querySelector('a.job-name, a.job-card-left, a[href*="/job_detail/"]');
         const href = linkEl ? (linkEl.getAttribute('href') || '') : '';
         const jobMatch = /\/job_detail\/([^/.?]+)\.html/i.exec(href);
         const encryptJobId = jobMatch ? jobMatch[1] : '';
@@ -71,8 +72,8 @@ _EXTRACT_SEARCH_DOM_JS = r"""
             return el ? (el.textContent || '').replace(/\s+/g, ' ').trim() : '';
         };
         const title = txt('.job-name');
-        const salaryDesc = txt('.salary');
-        const areaText = txt('.job-area, .job-area-wrapper');
+        const salaryDesc = txt('.salary, .job-salary');
+        const areaText = txt('.job-area, .job-area-wrapper, .company-location');
         const parts = areaText.split(/[·\s]+/).filter(Boolean);
         const cityName = parts[0] || '';
         const areaDistrict = parts[1] || '';
@@ -84,11 +85,11 @@ _EXTRACT_SEARCH_DOM_JS = r"""
         const welfareList = welfareText
             ? welfareText.split(/[，,、]/).map((s) => s.trim()).filter(Boolean)
             : [];
-        const brandName = txt('.company-name a, .company-name');
+        const brandName = txt('.company-name a, .company-name, .boss-name');
         const compTags = Array.from(card.querySelectorAll('.company-tag-list li')).map((el) =>
             (el.textContent || '').replace(/\s+/g, ' ').trim()
         ).filter(Boolean);
-        const bossName = txt('.info-public');
+        const bossName = txt('.info-public, .boss-name');
         const bossOnline = Boolean(card.querySelector('.boss-online-tag, .boss-online-icon'));
 
         items.push({
@@ -123,14 +124,19 @@ _EXTRACT_SEARCH_DOM_JS = r"""
 """
 
 _MARK_CARD_BY_ID_JS = r"""
-({ securityId, lid }) => {
+({ securityId, lid, encryptJobId }) => {
     document
         .querySelectorAll('[data-cdp-target-card]')
         .forEach((el) => el.removeAttribute('data-cdp-target-card'));
-    const cards = Array.from(document.querySelectorAll('.job-card-wrapper, li.job-card-wrap'));
+    const cardSel = '.job-card-box, .job-card-wrapper, li.job-card-wrap';
+    const cards = Array.from(document.querySelectorAll(cardSel));
     for (const card of cards) {
-        const a = card.querySelector('a.job-card-left, a[href*="/job_detail/"]');
+        const a = card.querySelector('a.job-name, a.job-card-left, a[href*="/job_detail/"]');
         const href = a ? (a.getAttribute('href') || '') : '';
+        if (encryptJobId && href.includes(encryptJobId)) {
+            card.setAttribute('data-cdp-target-card', '1');
+            return { found: true, href };
+        }
         if (securityId && href.includes(securityId)) {
             card.setAttribute('data-cdp-target-card', '1');
             return { found: true, href };
@@ -424,7 +430,8 @@ class BossDriver:
                 {
                     "type": "wait_for_function",
                     "expression": (
-                        "() => Boolean(document.querySelector('.job-card-wrapper, .job-empty-box, "
+                        "() => Boolean(document.querySelector('.job-card-box, .job-card-wrapper, "
+                        "a[href*=\"/job_detail/\"], .job-empty-box, "
                         ".verify-slider, .nc-container'))"
                     ),
                     "timeout_ms": min(self.request_timeout_ms, 15000),
@@ -486,7 +493,13 @@ class BossDriver:
         return await self.throttle.run(_execute, profile="default")
 
     # 在当前列表页查找并真实点击目标卡片（捕获页面自身 card.json 与右侧预览 DOM），用详情慢节流
-    async def fetch_job_card(self, security_id: str, lid: str = "") -> dict[str, Any]:
+    async def fetch_job_card(
+        self,
+        security_id: str,
+        lid: str = "",
+        *,
+        encrypt_job_id: str = "",
+    ) -> dict[str, Any]:
         raise_if_locked(self.data_dir)
 
         async def _execute() -> dict[str, Any]:
@@ -500,7 +513,11 @@ class BossDriver:
                     {
                         "type": "evaluate",
                         "expression": _MARK_CARD_BY_ID_JS,
-                        "arg": {"securityId": security_id, "lid": lid},
+                        "arg": {
+                            "securityId": security_id,
+                            "lid": lid,
+                            "encryptJobId": encrypt_job_id,
+                        },
                     },
                     {"type": "evaluate", "expression": _RISK_DOM_EXPR},
                 ],
