@@ -136,16 +136,19 @@ export function assertCartPayload(payload: unknown): CartListData {
   return extractCart(payload);
 }
 
-// 加购端点（cart.taobao.com/add_cart_item.htm）成功响应：GBK HTML 内嵌
-// 「TB.Detail.CartResult = { "cartQuantity": "21", "cartPrice": "" }」。
-// cartQuantity 是网关侧购物车全量计数（含失效/隐藏条目，query.bag 只回当前页
-// 有效条目，两者不相等是常态）——只作加购成功的旁证，真实核对以回读 query.bag 为准。
+// 旧 PC 加购端点（cart.taobao.com/add_cart_item.htm）响应解析（保留兼容导出）：
+// 成功时为 TB.Detail.CartResult = { "cartQuantity": "21", "cartPrice": "" }；
+// 若包含 error / errorCode（如 CART_ILLEGAL_REQUEST_ERROR / CART_ITEM_MUST_CHOOSE_SKU）
+// 一律返回 null，绝不允许把报错当作加购成功。
 export function parseAddCartResult(text: string): { cartQuantity?: string; cartPrice?: string; [key: string]: unknown } | null {
   const match = String(text || '').match(/TB\.Detail\.CartResult\s*=\s*(\{[^}]*\})/);
   if (!match?.[1]) return null;
   try {
     const parsed = JSON.parse(match[1]) as unknown;
-    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const obj = parsed as Record<string, unknown>;
+    if (obj.error || obj.errorCode) return null;
+    return obj;
   } catch { return null; }
 }
 

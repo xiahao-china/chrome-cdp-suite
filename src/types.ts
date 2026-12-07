@@ -481,6 +481,7 @@ export interface CartAddOptions {
 }
 
 export interface CartAddData {
+  cartId: string | null;
   itemId: string;
   skuId: string | null;
   quantity: number;

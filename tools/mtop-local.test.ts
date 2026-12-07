@@ -568,11 +568,20 @@ test('cart: assertCartPayload 对结构缺失（data 为空对象）报 NO_RESUL
   assert.throws(() => assertCartPayload({}), error => getErrorCode(error) === 'NO_RESULTS');
 });
 
-// ── cart-add: 加购响应解析（fixture 摘自 2026-11-14 真实探针响应）──
-test('cart-add: TB.Detail.CartResult 提取 cartQuantity，非 JSON 容错', () => {
+// ── cart-add: 旧 PC 端点响应解析（保留兼容导出，必须拦截 error/errorCode 杜绝假阳性）──
+test('cart-add: TB.Detail.CartResult 提取 cartQuantity，拦截 error/errorCode 与非 JSON 容错', () => {
   const body = '\n\t    TB.Detail.CartResult = {\n    "cartQuantity": "21",\n    "cartPrice": ""\n    }\n\t';
   const parsed = parseAddCartResult(body);
   assert.deepEqual(parsed, { cartQuantity: '21', cartPrice: '' });
+  assert.equal(
+    parseAddCartResult('TB.Detail.CartResult = { "error": "非法请求", "errorCode": "CART_ILLEGAL_REQUEST_ERROR" }'),
+    null,
+    '含 error / errorCode 的响应绝不能判为成功',
+  );
+  assert.equal(
+    parseAddCartResult('TB.Detail.CartResult = { "errorCode": "CART_ITEM_MUST_CHOOSE_SKU" }'),
+    null,
+  );
   assert.equal(parseAddCartResult('<html>login required</html>'), null);
   assert.equal(parseAddCartResult('TB.Detail.CartResult = { broken'), null);
   assert.equal(parseAddCartResult(''), null);
@@ -714,35 +723,55 @@ test('cookie.json + warmSession: 缺 cna 时预热写入 .runtime，跨进程复
   assert.equal(loaded.cookies.cna?.value, 'PRIMARY_CNA_999');
 });
 
-test('addToCart: 走全局限速、脱敏 _tb_token_、诚实记录风控日志、不嵌套多写 cart-list 操作日志', async () => {
+test('addToCart: 走 mtop.trade.addBag v3.1 POST、全局限速、无敏感泄露、风控/MTOP 错误传播、不嵌套写 cart-list 日志', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'tb-cartadd-'));
   isolate(dir);
   const runtimeDir = join(dir, '.runtime');
   await writeFile(join(dir, 'cookie.json'), JSON.stringify({
-    cookie: 'unb=88; cookie2=ok; cna=c88; _m_h5_tk=tok_88; _tb_token_=SECRET_CSRF_TOKEN_XYZ',
+    cookie: 'unb=88; cookie2=SECRET_COOKIE2_VAL; cna=c88; _m_h5_tk=SECRET_TOKEN_88_1710000000',
   }));
   const bagPayload = {
     ret: ['SUCCESS::调用成功'],
     data: {
       data: {
         header_1: { id: '1', tag: 'header', fields: { title: '购物车' } },
-        item_777: {
-          id: '777', tag: 'item', bundleId: 's_1',
-          fields: { itemId: '555666', cartId: '777', title: '测试商品', sku: { skuId: '0' }, quantity: '2', pay: { nowTitle: '￥1.50', total: 150 }, isChecked: 'true', canCheck: true },
+        item_4650370740946: {
+          id: '4650370740946', tag: 'item', bundleId: 's_1',
+          fields: {
+            itemId: '555666', cartId: '4650370740946', title: '测试商品',
+            sku: { skuId: '0' }, quantity: '2',
+            pay: { nowTitle: '￥1.50', total: 150 }, isChecked: 'true', canCheck: true,
+          },
         },
         shop_s_1: { id: 's_1', tag: 'shop', fields: { title: '测试店', bizArgs: { shopId: 1 } } },
         submit_1: { id: '1', tag: 'submit', fields: { quantity: 1, submit: { title: '结算(1)' }, pay: { priceTitle: '￥1.50', totalDiscount: '￥0' } } },
       },
     },
   };
-  let mode: 'ok' | 'tmd' = 'ok';
-  const timestamps: Array<{ href: string; t: number }> = [];
-  const mockFetch: FetchLike = async url => {
+  let mode: 'ok' | 'risk' | 'mtop_err' = 'ok';
+  const calls: Array<{ href: string; method: string; body: string | null; t: number }> = [];
+  const mockFetch: FetchLike = async (url, init) => {
     const href = String(url);
-    timestamps.push({ href, t: Date.now() });
-    if (href.includes('add_cart_item.htm')) {
-      if (mode === 'tmd') return mockResponse('<html>_____tmd_____ punish</html>', { status: 200 });
-      return mockResponse('TB.Detail.CartResult = { "cartQuantity": "5", "cartPrice": "" }', { status: 200 });
+    const method = String(init?.method || 'GET');
+    const body = init?.body != null ? String(init.body) : null;
+    calls.push({ href, method, body, t: Date.now() });
+    if (href.includes('mtop.trade.addbag/3.1')) {
+      if (mode === 'risk') {
+        return mockResponse({ ret: ['RGV587::哎哟喂,被挤爆啦'], data: {} });
+      }
+      if (mode === 'mtop_err') {
+        return mockResponse({ ret: ['FAIL_BIZ_CART_FULL::购物车已满'], data: {} });
+      }
+      return mockResponse({
+        ret: ['SUCCESS::调用成功'],
+        data: {
+          msg: '加购成功',
+          itemId: 555666,
+          quantity: 2,
+          cartId: 4650370740946,
+          cartQuantity: 20,
+        },
+      });
     }
     return mockResponse(bagPayload);
   };
@@ -750,30 +779,48 @@ test('addToCart: 走全局限速、脱敏 _tb_token_、诚实记录风控日志�
   const adapter = new MtopAdapter({ client, runtimeDir });
   const res = await adapter.addToCart('555666', { quantity: 2 });
   assert.equal(res.data.entryFound, true);
-  assert.equal(res.data.cartQuantity, 5);
-  assert.equal(timestamps.length, 2, '1 次 add_cart_item + 1 次 query.bag 回读');
-  assert.ok(timestamps[1]!.t - timestamps[0]!.t >= 60, `回读必须受 addToCart 写入的限速坑位约束（实测间隔 ${timestamps[1]!.t - timestamps[0]!.t}ms）`);
+  assert.equal(res.data.cartId, '4650370740946');
+  assert.equal(res.data.cartQuantity, 20);
+  assert.equal(res.meta.provider, 'mtop-http-cart-add');
+  assert.equal(calls.length, 2, '1 次 mtop.trade.addBag + 1 次 query.bag 回读');
+  assert.equal(calls[0]?.method, 'POST');
+  const form = new URLSearchParams(calls[0]?.body || '');
+  assert.equal(form.get('api'), 'mtop.trade.addBag');
+  assert.equal(form.get('v'), '3.1');
+  assert.equal(form.get('ecode'), '1');
+  assert.deepEqual(JSON.parse(form.get('data') || '{}'), {
+    itemId: '555666',
+    quantity: '2',
+    cartFrom: 'taobao_client',
+  });
+  assert.ok(calls[1]!.t - calls[0]!.t >= 60, `回读必须受限速约束（实测间隔 ${calls[1]!.t - calls[0]!.t}ms）`);
 
-  // 风控场景：HTTP 200 返回 _____tmd_____ 必须抛 RISK_CONTROL 且日志记 ok:false, code:RISK_CONTROL
-  mode = 'tmd';
+  // 风控场景：RGV587 必须抛 RISK_CONTROL 且日志记 ok:false, code:RISK_CONTROL
+  mode = 'risk';
   await assert.rejects(adapter.addToCart('555666', { quantity: 1 }), error => getErrorCode(error) === 'RISK_CONTROL');
 
-  // 校验请求日志：无明文 _tb_token_、waitMs/code 准确
-  const rawReqLog = await readFile(join(runtimeDir, 'log', 'mtop-request-log.jsonl'), 'utf8');
-  assert.ok(!rawReqLog.includes('SECRET_CSRF_TOKEN_XYZ'), '请求日志绝对不能泄露 _tb_token_');
-  assert.ok(rawReqLog.includes('_tb_token_=REDACTED'), '请求日志应对 _tb_token_ 脱敏');
-  const reqEntries = rawReqLog.trim().split('\n').map(l => JSON.parse(l) as { api: string; ok: boolean; code?: string; waitMs?: number });
-  const cartAddLogs = reqEntries.filter(e => e.api === 'cart-add');
-  assert.equal(cartAddLogs.length, 2);
-  assert.equal(cartAddLogs[0]?.ok, true);
-  assert.equal(cartAddLogs[1]?.ok, false);
-  assert.equal(cartAddLogs[1]?.code, 'RISK_CONTROL');
-  assert.ok((cartAddLogs[1]?.waitMs ?? 0) >= 50, '第 2 次加购应经过限速等待并记录 waitMs');
+  // 业务 MTOP 错误：必须抛 MTOP_ERROR，不伪装成功
+  mode = 'mtop_err';
+  await assert.rejects(adapter.addToCart('555666', { quantity: 1 }), error => getErrorCode(error) === 'MTOP_ERROR');
 
-  // 校验操作日志：2 次 cart-add 只产生 2 条 cart-add，无嵌套的 cart-list
+  // 校验请求日志：无明文 Cookie/token、waitMs/code 准确
+  const rawReqLog = await readFile(join(runtimeDir, 'log', 'mtop-request-log.jsonl'), 'utf8');
+  assert.ok(!rawReqLog.includes('SECRET_COOKIE2_VAL'), '请求日志绝对不能泄露 cookie2');
+  assert.ok(!rawReqLog.includes('SECRET_TOKEN_88'), '请求日志绝对不能泄露 _m_h5_tk');
+  const reqEntries = rawReqLog.trim().split('\n').map(l => JSON.parse(l) as { api: string; ok: boolean; code?: string; waitMs?: number });
+  const addBagLogs = reqEntries.filter(e => e.api === 'mtop.trade.addBag');
+  assert.equal(addBagLogs.length, 3);
+  assert.equal(addBagLogs[0]?.ok, true);
+  assert.equal(addBagLogs[1]?.ok, false);
+  assert.equal(addBagLogs[1]?.code, 'RISK_CONTROL');
+  assert.ok((addBagLogs[1]?.waitMs ?? 0) >= 50, '第 2 次加购应经过限速等待并记录 waitMs');
+  assert.equal(addBagLogs[2]?.ok, false);
+  assert.equal(addBagLogs[2]?.code, 'MTOP_ERROR');
+
+  // 校验操作日志：3 次 cart-add 只产生 3 条 cart-add，无嵌套的 cart-list
   const opEntries = (await readFile(join(runtimeDir, 'log', 'mtop-operation-log.jsonl'), 'utf8'))
     .trim().split('\n').map(l => JSON.parse(l) as { operation: string });
-  assert.deepEqual(opEntries.map(e => e.operation), ['cart-add', 'cart-add']);
+  assert.deepEqual(opEntries.map(e => e.operation), ['cart-add', 'cart-add', 'cart-add']);
 });
 
 test('MtopClient & reserveSlot: 环境变量 0 不被吞掉，限速等待期间中止抛 CANCELLED', async () => {

@@ -36,8 +36,8 @@
     "build": "tsc",
     "typecheck": "tsc -p tsconfig.test.json --noEmit",
     "taobao": "node bin/taobao.js",
-    "test": "npm run build && tsc -p tsconfig.test.json && node --test .runtime/test-build/tools/mtop-local.test.js .runtime/test-build/tools/shop-search.test.js .runtime/test-build/tools/cli-and-pipeline.test.js",
-    "probe:mtop": "node tools/probe-mtop.js",
+    "test": "npm run build && tsc -p tsconfig.test.json && node --env-file=tools/test.env --test .runtime/test-build/tools/mtop-local.test.js .runtime/test-build/tools/shop-search.test.js .runtime/test-build/tools/cli-and-pipeline.test.js .runtime/test-build/tools/cdp-transport.test.js",
+    "probe:mtop": "node tools/archive/probe-mtop.js",
     "pkg": "npm run build && node tools/package-skill.mjs && powershell -NoProfile -Command \"Compress-Archive -Path .runtime/skill-stage/taobao-product-search -DestinationPath dist/taobao-product-search.zip -Force\""
   },
   "devDependencies": {

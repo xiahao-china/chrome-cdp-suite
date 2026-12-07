@@ -277,31 +277,32 @@ test('removeFromCart: 拉树 → POST update.bag → 回读核对，覆盖成功
   assert.equal(c3.calls.length, 1);
 });
 
-// ── 6. addToCart SKU 路径与缺 token / 登录页 / 坏响应 ──
-test('addToCart: 带 skuId 匹配回读，覆盖缺 _tb_token_ / 登录页 / 不可解析响应', async () => {
+// ── 6. addToCart SKU 路径（mtop.trade.addBag 3.1 POST）与登录失效 / 业务报错 ──
+test('addToCart: 带 skuId 走 mtop.trade.addBag v3.1 匹配回读，覆盖登录失效与业务错误', async () => {
   const base = await makeTempDir('tb-addsku-');
   process.env.TAOBAO_COOKIE_FILE = join(base, 'cookie.json');
   const runtimeDir = join(base, '.runtime');
 
-  // 6a) 缺 _tb_token_ → AUTH_REQUIRED
-  await writeFile(join(base, 'cookie.json'), JSON.stringify({ cookie: 'unb=1; cookie2=ok' }));
-  const aNoTok = new MtopAdapter({ client: new MtopClient({ runtimeDir, minIntervalMs: 0, jitterMs: 0 }), runtimeDir });
-  await assert.rejects(aNoTok.addToCart('555', { skuId: '111' }), error => getErrorCode(error) === 'AUTH_REQUIRED');
-
-  // 6b) 带 skuId 正常加购并匹配回读 + 登录页 + 不可解析
   await writeFile(join(base, 'cookie.json'), JSON.stringify({
-    cookie: 'unb=1; cookie2=ok; cna=c1; _m_h5_tk=t_1; _tb_token_=tok123',
+    cookie: 'unb=1; cookie2=ok; cna=c1; _m_h5_tk=t_1',
   }));
   let step = 0;
-  const seenUrls: string[] = [];
-  const mockFetch: FetchLike = async url => {
+  const seenRequests: Array<{ href: string; method: string; body: string | null }> = [];
+  const mockFetch: FetchLike = async (url, init) => {
     const href = String(url);
-    seenUrls.push(href);
-    if (href.includes('add_cart_item.htm')) {
+    seenRequests.push({ href, method: String(init?.method || 'GET'), body: init?.body != null ? String(init.body) : null });
+    if (href.includes('mtop.trade.addbag/3.1')) {
       step += 1;
-      if (step === 1) return mockResponse('TB.Detail.CartResult = { "cartQuantity": "3", "cartPrice": "" }');
-      if (step === 2) return mockResponse('<html>please login first</html>');
-      return mockResponse('<html>unexpected empty page</html>');
+      if (step === 1) {
+        return mockResponse({
+          ret: ['SUCCESS::调用成功'],
+          data: { msg: '加购成功', itemId: 555, skuId: 111, quantity: 2, cartId: 88, cartQuantity: 3 },
+        });
+      }
+      if (step === 2) {
+        return mockResponse({ ret: ['FAIL_SYS_SESSION_EXPIRED::Session过期'], data: {} });
+      }
+      return mockResponse({ ret: ['FAIL_BIZ_SKU_INVALID::规格已下架'], data: {} });
     }
     return mockResponse({
       ret: ['SUCCESS::调用成功'],
@@ -320,11 +321,20 @@ test('addToCart: 带 skuId 匹配回读，覆盖缺 _tb_token_ / 登录页 / 不
   const adapter = new MtopAdapter({ client, runtimeDir });
   const res = await adapter.addToCart('555', { skuId: '111', quantity: 2 });
   assert.equal(res.data.entryFound, true);
+  assert.equal(res.data.cartId, '88');
+  assert.equal(res.data.cartQuantity, 3);
   assert.equal(res.data.entry?.sku?.skuId, '111');
-  assert.ok(seenUrls[0]?.includes('sku_id=111'));
+  assert.equal(seenRequests[0]?.method, 'POST');
+  const form = new URLSearchParams(seenRequests[0]?.body || '');
+  assert.deepEqual(JSON.parse(form.get('data') || '{}'), {
+    itemId: '555',
+    skuId: '111',
+    quantity: '2',
+    cartFrom: 'taobao_client',
+  });
 
   await assert.rejects(adapter.addToCart('555', { skuId: '111' }), error => getErrorCode(error) === 'AUTH_REQUIRED');
-  await assert.rejects(adapter.addToCart('555', { skuId: '111' }), error => getErrorCode(error) === 'CART_ADD_ERROR');
+  await assert.rejects(adapter.addToCart('555', { skuId: '111' }), error => getErrorCode(error) === 'MTOP_ERROR');
 });
 
 // ── 7. ShopSearchAdapter 多页翻页、空页收尾、风控/登录墙/缓存失效清理 ──

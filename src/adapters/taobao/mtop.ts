@@ -1,11 +1,10 @@
 import { TaobaoError, requireId, checkAbort, getErrorCode, getErrorMessage } from '../../core/errors.js';
 import { parsePrice } from '../../core/money.js';
-import { MtopClient, withOperationLog, reserveSlot, appendRequestLog } from '../../core/mtop-client.js';
-import { loadCookies, saveCookies, mergeSetCookies, cookieHeader } from '../../core/cookie-store.js';
+import { MtopClient, withOperationLog, appendRequestLog } from '../../core/mtop-client.js';
 import { normalizeUrl } from '../../core/url.js';
 import { expandNodes, extractCatalogFromNodes, resolveSpec, publicSpecs, skuPrice } from './specs.js';
 import { assertOrdersPayload } from './orders.js';
-import { assertCartPayload, parseAddCartResult, buildRemoveUpdateData } from './cart.js';
+import { assertCartPayload, buildRemoveUpdateData } from './cart.js';
 import type {
   BatchCallbacks,
   BatchData,
@@ -19,7 +18,6 @@ import type {
   CatalogShopInfo,
   DetailData,
   ExtractedCatalog,
-  FetchLike,
   FetchedCatalog,
   InternalSpecs,
   MtopClientLike,
@@ -29,7 +27,6 @@ import type {
   OrdersOptions,
   PublicSpecs,
   RawSkuInfoEntry,
-  ResponseLike,
   ReviewSummaryData,
   SdkResult,
   SearchData,
@@ -54,17 +51,14 @@ const ORDER_API = ['mtop.taobao.order.queryboughtlistV2', '1.0'] as const;
 const RATE_API = ['mtop.taobao.rate.detaillist.get', '4.0'] as const;
 // 购物车内容接口：挂在 H5 购物车页面上下文，同样要求登录请求标记（ecode=1）。
 const CART_API = ['mtop.trade.query.bag', '5.0'] as const;
+// addBag 3.1：购物车加购 MTOP 写接口（支持单品与多 SKU 规格），POST + ecode=1。
+const ADD_BAG_API = ['mtop.trade.addBag', '3.1'] as const;
 // update.bag 4.0：购物车统一写接口（删除/改数量/勾选等），dinamicx 链接协议，POST。
 const UPDATE_BAG_API = ['mtop.trade.update.bag', '4.0'] as const;
 const CART_REQUEST: Pick<MtopRequestOptions, 'extraParams' | 'referer'> = {
   extraParams: { ecode: '1', AntiCreep: 'true', AntiFlood: 'true', LoginRequest: 'true', ttid: '##h5' },
   referer: 'https://main.m.taobao.com/cart/index.html',
 };
-// 加购走 PC 网页端点（非 MTOP）：cart.taobao.com/add_cart_item.htm，GBK 响应。
-// 2026-11-14 实测：最小参数 item_id + quantity + _tb_token_ 即成功（无需 2016 年
-// 资料里的 opp/ct/nekot），响应为 GBK HTML 内嵌 TB.Detail.CartResult JSON。
-const CART_ADD_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
-const CART_ADD_GBK = new TextDecoder('gbk');
 
 const SORTS: Readonly<Record<SearchSort, string>> = {
   default: '',
@@ -537,10 +531,9 @@ export class MtopAdapter {
     });
   }
 
-  // 加入购物车（写操作）：PC 网页端点一次请求 + 回读 query.bag 一次核对。
-  // 前提：Cookie 须含 _tb_token_（PC 登录 CSRF 令牌，浏览器登录态自带）。
-  // 带规格商品须传 skuId；skuId 路径有开源参照（clawhub/QGB）但未实测，
-  // 失败时会如实报错并保留服务端响应原文供排查。
+  // 加入购物车（写操作）：mtop.trade.addBag 3.1 (POST) + 回读 query.bag 核对。
+  // 2026-12-07 真机验证：兼容单品与多 SKU 规格（cartFrom=taobao_client），
+  // 返回 cartId / cartQuantity，全程复用 MtopClient 限速、日志与风控/登录态错误分类。
   async addToCart(itemId: string, { skuId = null, quantity = 1 }: CartAddOptions = {}, signal?: AbortSignal): Promise<SdkResult<CartAddData>> {
     requireId(itemId);
     if (!Number.isInteger(quantity) || quantity < 1 || quantity > 999) {
@@ -550,106 +543,48 @@ export class MtopAdapter {
       throw new TaobaoError('INVALID_ARGUMENT', 'skuId 须为纯数字（specs 命令输出的 skuId）。');
     }
     return this.withLog('cart-add', { itemId, skuId: skuId ?? null, quantity }, async () => {
-      const store = await loadCookies(this.options.runtimeDir);
-      const token = store.cookies._tb_token_?.value;
-      if (!token) {
-        throw new TaobaoError('AUTH_REQUIRED',
-          'Cookie 缺少 _tb_token_（PC 登录 CSRF 令牌），无法加购。请从浏览器重新复制完整 Cookie 并更新 cookie.json。');
-      }
       checkAbort(signal);
-      // 限速与超时配置均以 MtopClient.options 为准（默认 10000+5000ms / 15000ms），
-      // 缺省再回退 adapter.options，避免默认调用时 minIntervalMs 为 undefined 击穿全局限速。
-      const minIntervalMs = this.client.options?.minIntervalMs ?? this.options.minIntervalMs ?? 10000;
-      const jitterMs = this.client.options?.jitterMs ?? this.options.jitterMs ?? 5000;
-      const waitStart = Date.now();
-      await reserveSlot(this.options.runtimeDir, minIntervalMs, jitterMs, signal);
-      const waitMs = Date.now() - waitStart;
-      checkAbort(signal);
-      const params = new URLSearchParams({
-        item_id: String(itemId),
+      const addBagData: Record<string, string> = {
+        itemId: String(itemId),
         quantity: String(quantity),
-        _tb_token_: token,
-        ...(skuId ? { sku_id: String(skuId) } : {}),
-      });
-      const url = `https://cart.taobao.com/add_cart_item.htm?${params}`;
-      // 日志脱敏：绝不把 _tb_token_ 写入请求日志。
-      const logParams = new URLSearchParams(params);
-      logParams.set('_tb_token_', 'REDACTED');
-      const logUrl = `https://cart.taobao.com/add_cart_item.htm?${logParams}`;
-      const timeoutMs = this.client.options?.timeoutMs ?? this.options.timeoutMs ?? 15000;
-      const timeoutSignal = AbortSignal.timeout(timeoutMs);
-      const fetchSignal = signal
-        ? (typeof AbortSignal.any === 'function' ? AbortSignal.any([timeoutSignal, signal]) : signal)
-        : timeoutSignal;
-      const fetchFn: FetchLike = this.client.fetch || (globalThis.fetch as unknown as FetchLike);
-      const started = Date.now();
-      const logAttempt = async (outcome: Record<string, unknown>): Promise<void> => {
-        await appendRequestLog(this.options.runtimeDir, {
-          t: started, ts: new Date(started).toISOString(), api: 'cart-add',
-          itemId: String(itemId), skuId: skuId ? String(skuId) : null, quantity,
-          waitMs, ms: Date.now() - started, url: logUrl, ...outcome,
-        });
+        cartFrom: 'taobao_client',
+        ...(skuId ? { skuId: String(skuId) } : {}),
       };
-      let response: ResponseLike;
-      try {
-        response = await fetchFn(url, {
-          headers: {
-            'User-Agent': CART_ADD_UA,
-            Accept: 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8',
-            Referer: `https://item.taobao.com/item.htm?id=${itemId}`,
-            Cookie: cookieHeader(store),
-          },
-          redirect: 'manual',
-          signal: fetchSignal,
-        });
-      } catch (error: unknown) {
-        if (signal?.aborted) {
-          await logAttempt({ ok: false, code: 'CANCELLED' });
-          throw new TaobaoError('CANCELLED', '任务已取消。');
-        }
-        await logAttempt({ ok: false, code: 'NETWORK_ERROR' });
-        throw new TaobaoError('NETWORK_ERROR', `加购请求失败：${getErrorMessage(error)}`);
-      }
-      mergeSetCookies(store, response.headers.getSetCookie());
-      await saveCookies(store, this.options.runtimeDir);
-      const ab = response.arrayBuffer ? await response.arrayBuffer() : new ArrayBuffer(0);
-      const body = CART_ADD_GBK.decode(Buffer.from(ab));
-      if (/_____tmd_____/.test(body)) {
-        await logAttempt({ ok: false, code: 'RISK_CONTROL', http: response.status });
-        throw new TaobaoError('RISK_CONTROL', '加购被淘宝风控拦截（TMD 滑块）。等待几分钟并在浏览器正常访问一次 taobao.com 后重试。');
-      }
-      const result = parseAddCartResult(body);
-      if (/login/i.test(body) && !result) {
-        await logAttempt({ ok: false, code: 'AUTH_REQUIRED', http: response.status });
-        throw new TaobaoError('AUTH_REQUIRED', '加购返回登录页：登录 Cookie 失效。请在浏览器登录后重新 sync-cookie。');
-      }
-      if (!result) {
-        await logAttempt({ ok: false, code: 'CART_ADD_ERROR', http: response.status });
-        throw new TaobaoError('CART_ADD_ERROR',
-          `加购响应无法解析（HTTP ${response.status}）。商品可能已下架、限购或端点结构变化。`,
-          { bodyHead: body.slice(0, 400) });
-      }
-      await logAttempt({ ok: true, http: response.status });
-      // 回读核对：加购响应的 cartQuantity 是网关全量计数（含失效条目），不可比数量；
-      // 以 query.bag 里出现 itemId+skuId 条目为准。
+      const result = await this.client.request(ADD_BAG_API[0], ADD_BAG_API[1], addBagData, {
+        signal,
+        ...CART_REQUEST,
+        referer: `https://item.taobao.com/item.htm?id=${itemId}`,
+        method: 'POST',
+      });
+      const cartId = result.cartId != null && /^\d+$/.test(String(result.cartId))
+        ? String(result.cartId)
+        : null;
+      const parsedQty = Number.parseInt(String(result.cartQuantity ?? ''), 10);
+      const cartQuantity = Number.isFinite(parsedQty) ? parsedQty : null;
+
+      // 回读核对：优先按 addBag 返回的 cartId 精确匹配，其次按 itemId + skuId 匹配。
       const cart = assertCartPayload(await this.fetchCartPayload(signal));
-      const entry = (cart.items || []).find(item => item.itemId === String(itemId)
-        && (skuId ? item.sku?.skuId === String(skuId) : item.sku === null || item.sku === undefined));
-      const cartQuantity = Number.parseInt(String(result.cartQuantity ?? ''), 10);
+      const entry = (cart.items || []).find(item =>
+        (cartId && item.cartId === cartId)
+        || (item.itemId === String(itemId)
+          && (skuId ? item.sku?.skuId === String(skuId) : item.sku === null || item.sku === undefined)),
+      );
       return {
         data: {
+          cartId: entry?.cartId ?? cartId,
           itemId: String(itemId),
           skuId: skuId ?? null,
           quantity,
           added: true,
-          cartQuantity: Number.isFinite(cartQuantity) ? cartQuantity : null,
+          cartQuantity,
           entryFound: Boolean(entry),
           entry: entry ?? null,
         },
         meta: {
-          provider: 'web-cart-add', observedAt: new Date().toISOString(),
+          provider: 'mtop-http-cart-add',
+          observedAt: new Date().toISOString(),
           verification: entry ? 'query-bag-confirmed' : 'not-in-current-page',
-          note: entry ? undefined : '加购请求已成功（网关返回 cartQuantity），但 query.bag 当前页未出现该条目——购物车可能分页或该商品待生效，请人工核对。',
+          note: entry ? undefined : 'mtop.trade.addBag 已返回成功，但 query.bag 当前页未出现该条目——购物车可能分页或待生效，请人工核对。',
         },
       };
     });

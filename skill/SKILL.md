@@ -1,6 +1,6 @@
 ---
 name: taobao-product-search
-description: 淘宝商品查询工具（纯 HTTP MTOP 直连）。当用户需要搜索淘宝商品、查商品规格/SKU、按规格核价（真实价格而非引流价）、查店铺信誉（天猫标识/DSR 评分/店铺标签）、查评价数量与默认好评占比、批量比价或配单、查购物记录（已买到的宝贝/订单列表）、查购物车当前内容（购物车里有什么/加购核对）、加入购物车（加购指定商品）、删除购物车商品（删掉不想要的加购条目）、在某家店铺内搜商品（店内搜索/搜本店）时使用。触发词：淘宝搜一下、查淘宝商品、淘宝价格、SKU 核价、店铺评分、天猫还是淘宝、评价多少、批量查商品、商品比价、我的订单、购物记录、购物车、加购了什么、加入购物车、帮我加购、删除购物车、删掉购物车里的、从购物车移除、店内搜索、这家店里搜。返回结构化 JSON，含标题/价格/库存/店铺/SKU 树/订单明细/购物车条目。
+description: 淘宝商品查询工具（默认 CDP 浏览器混合模式，支持纯 HTTP 回退）。当用户需要搜索淘宝商品、查商品规格/SKU、按规格核价（真实价格而非引流价）、查店铺信誉（天猫标识/DSR 评分/店铺标签）、查评价数量与默认好评占比、批量比价或配单、查购物记录（已买到的宝贝/订单列表）、查购物车当前内容（购物车里有什么/加购核对）、加入购物车（加购指定商品）、删除购物车商品（删掉不想要的加购条目）、在某家店铺内搜商品（店内搜索/搜本店）时使用。触发词：淘宝搜一下、查淘宝商品、淘宝价格、SKU 核价、店铺评分、天猫还是淘宝、评价多少、批量查商品、商品比价、我的订单、购物记录、购物车、加购了什么、加入购物车、帮我加购、删除购物车、删掉购物车里的、从购物车移除、店内搜索、这家店里搜。返回结构化 JSON，含标题/价格/库存/店铺/SKU 树/订单明细/购物车条目。
 agent_created: true
 ---
 
@@ -8,20 +8,44 @@ agent_created: true
 
 ## Overview
 
-通过捆绑的 CLI（零 npm 依赖，Node >= 22）直连淘宝 MTOP H5 网关查询商品数据与购物记录。九个命令：`search`（关键词搜索）、`specs`（规格树）、`detail`（按 SKU 核价）、`shop-search`（店铺内搜索）、`batch`（批量）、`orders`（已买到的宝贝）、`cart-list`（购物车当前内容）、`cart-add`（加入购物车）、`cart-remove`（删除购物车条目）。输出统一 `{ ok, operation, data, error, meta }` JSON 信封。
+通过捆绑的 CLI（零 npm 依赖，Node >= 22）查询淘宝商品数据与购物记录。九个命令：`search`（关键词搜索）、`specs`（规格树）、`detail`（按 SKU 核价）、`shop-search`（店铺内搜索）、`batch`（批量）、`orders`（已买到的宝贝）、`cart-list`（购物车当前内容）、`cart-add`（加入购物车）、`cart-remove`（删除购物车条目）。输出统一 `{ ok, operation, data, error, meta }` JSON 信封。
+
+## 传输层与启动检查（AI 执行前必读）
+
+默认走 **CDP 混合传输**（`TAOBAO_TRANSPORT=cdp`）：请求经本地守护进程转发至已登录淘宝的真实 Chrome 上下文发出，自动完成签名、`bx-*` 风控参数注入与 `tfstk`/`isg` 轮换，**无需手动配置 `cookie.json`**。
+
+1. **首次调用前建议健康检查**：`curl -s http://127.0.0.1:19222/health`（检查 `ws_connected: true` 与 `pages.taobao.ready: true`，同时返回 `pid` / `cdp_mode` 等诊断信息）。
+2. **daemon 未启动时**：CLI 会立即报 `NETWORK_ERROR`（**绝不静默回退纯 HTTP**，避免裸会话触发风控）。直接运行下方命令（**默认无锁防重 + 后台无窗口常驻**，日志写 `.runtime/cdp-daemon.log`，`19222` 就绪后启动器自动退出；首次需在 Chrome 点一次「允许 / Allow」，连接断开会自动重连）：
+   ```bash
+   "D:/项目/ai-guidance-packs/AI热插拔skill/gemini-web-bridge/.venv/Scripts/python.exe" D:/项目/taobao-script-search/tools/cdp_daemon.py
+   ```
+   - 常用管理与排障：`--status`（查看 PID 与实时健康诊断）、`--stop`（优雅停止且不关闭用户 Chrome）、`--foreground`（前台实时日志）。
+3. **显式回退纯 HTTP**：仅在无 Chrome 环境时由用户明确要求后设置 `TAOBAO_TRANSPORT=http`（此时必须配置 `cookie.json`）。
+4. 环境变量：`TAOBAO_CDP_URL`（默认 `http://127.0.0.1:19222`）、`TAOBAO_CDP_MODE`（`auto` 默认 / `active_port` / `endpoint`）、`TAOBAO_CDP_ENDPOINT`（默认 `http://127.0.0.1:9222`）、`TAOBAO_TRANSPORT`（`cdp` 默认 / `http`）。
 
 ## 关键约束（务必遵守）
 
-- **限速是刻意的**：相邻 MTOP 请求强制 10–15 秒随机间隔（默认 `TAOBAO_MTOP_MIN_INTERVAL_MS=10000` + `TAOBAO_MTOP_JITTER_MS=5000`，可用环境变量覆盖但调小有风控风险），跨进程排队。不要并发调用多次 CLI，不要试图绕过。深翻页/连续核价时保持同一节奏，宁可慢不可密——2026-11 实测 2 秒级连发 25+ 次即触发淘宝风控。批量 50 项 ≈ 10 分钟是正常速度；orders 每页 15 条，翻页同样受限速。
-- **禁止手拼未封装接口/参数**：不要用临时脚本直接调未封装的 MTOP 接口或自拼 `ttid`/`appVersion` 等参数。同一 Cookie 会话混入冲突的设备或协议指纹极易抬高账号风控分，甚至波及用户网页/App 端弹滑块。
-- **禁止滥用 `--reviews` 与重复拉详情**：不要给所有候选默认带 `--reviews`，也不要对同一 `itemId` 反复跑 `specs` → `batch` → `detail`。高频拉 `pcdetail` 与评价接口会成倍推高风控密度，仅对最终锁定的 1–2 款按需查评价，同商品多规格用 `batch` 一次核完。
-- **禁止无节制连翻 `orders`**：不要一次连续深翻 10+ 页订单，也不要短时间内密集累计数十次强登录态请求。`orders` 属强登录态隐私接口，实测数小时内叠加 20+ 页翻页与详情查询易触发账号侧风控；查旧订单先问大致时间跳页定位。
-- **列表价 ≠ 实价**：search 返回的价格是引流初筛价（可能偏低也可能偏高）。给用户报价格前，必须对候选商品跑 `detail` 按 SKU 核价。
-- **凭证即登录态**：Cookie 等同用户淘宝登录态，绝不把 cookie 内容写进回复、文件或命令回显。
-- **订单号是字符串**：17 位订单号超 JS number 精度，解析一律用对象键；输出保持字符串。
-- **失败处理**：`AUTH_REQUIRED` = Cookie 过期/未配置，提示用户从浏览器重新复制并更新 cookie 文件；`RISK_CONTROL` = 风控拦截（RGV587，请求指纹/频率问题，与登录态无关），**刻意不自动重试**（重试加重封禁）——等待几分钟、在浏览器正常访问一次 taobao.com 后再试；`ITEM_UNAVAILABLE` = 商品下架。batch 命中 AUTH/RISK 会立即终止剩余条目（`data.aborted`），处理后重跑。
+- **单并发与限速**：
+  - **CDP 模式（默认）**：限速由守护进程全局串行接管（读操作 3–5.5 秒、写操作 4–7 秒随机间隔）。**禁止并发调用多次 CLI**，按顺序逐条执行。
+  - **纯 HTTP 模式（`TAOBAO_TRANSPORT=http`）**：CLI 侧跨进程令牌桶强制 10–15 秒间隔（默认 `TAOBAO_MTOP_MIN_INTERVAL_MS=10000` + `TAOBAO_MTOP_JITTER_MS=5000`）。2026-11 实测 2 秒级连发 25+ 次即触发风控；批量 50 项 ≈ 10 分钟属正常速度。
+- **禁止手拼未封装接口/参数**：不要用临时脚本直调未封装 MTOP 接口或自拼 `ttid`/`appVersion` 等参数，避免污染账号风控分。
+- **禁止滥用 `--reviews` 与重复拉详情**：仅对最终锁定的 1–2 款按需查评价；同商品多规格用 `batch` 一次核完。
+- **禁止无节制连翻 `orders`**：`orders` 属强登录态隐私接口，查旧订单先问用户大致时间再跳页定位。
+- **列表价 ≠ 实价**：`search` / `shop-search` 返回的是引流初筛价，给用户报价前**必须**对候选商品跑 `detail` 按 SKU 核价。
+- **写操作红线**：`cart-add` 与 `cart-remove` 必须经用户明确确认目标商品/条目后逐条执行（CDP 通道下同样回读核对），绝不批量加购或清空购物车；下单付款永远交由用户人工完成。
+- **数据与安全规范**：17 位订单号与 `cartId` 必须保持字符串（超 JS number 精度）；绝不把 Cookie 内容打印到回复、文件或命令回显。
 - **请求日志**：`.runtime/log/mtop-request-log.jsonl` 每行一次真实请求（时间戳/接口/结果/限速等待 waitMs/耗时 ms），查节奏、复盘风控触发点用它；超 5MB 自动轮转同文件夹 `.old`，可整文件删除不影响功能。
-- **操作日志**：`.runtime/log/mtop-operation-log.jsonl` 每行一次业务查询（时间戳/查询类型 search·specs·detail·orders·review-summary·shop-search·cart-list·cart-add·cart-remove·batch/入参/完整业务结果或错误码）。想回溯「当时搜了什么关键词、返回了哪些商品、详情价格多少、加购/删除了什么」看这份；两份日志同文件夹同轮转规则。
+- **操作日志**：`.runtime/log/mtop-operation-log.jsonl` 每行一次业务查询（时间戳/查询类型/入参/完整业务结果或错误码）。想回溯「当时搜了什么、返回了哪些商品、价格多少、加购/删除了什么」看这份；两份日志同文件夹同轮转规则。
+
+## 错误恢复速查（AI 行动指南）
+
+| 错误码 (`error.code`) | 含义 | AI 下一步行动 |
+| --- | --- | --- |
+| `NETWORK_ERROR` | CDP daemon 未运行、连接超时或通道异常 | 先跑 `cdp_daemon.py --status` 或查 `http://127.0.0.1:19222/health`；未运行时按上方命令后台拉起（提醒用户在 Chrome 点「Allow」），异常可 `--stop` 重启或看 `.runtime/cdp-daemon.log`，**切勿擅自切到 `TAOBAO_TRANSPORT=http`** |
+| `RISK_CONTROL` | 触发淘宝风控滑块（RGV587） | **严禁自动重试**。立即停止后续查询，提示用户在 Chrome 常驻淘宝标签页手动划一次滑块，等待 1–2 分钟后再继续 |
+| `AUTH_REQUIRED` | 登录态失效 | **CDP 模式**：提示用户在 Chrome 中重新登录淘宝后重试；**HTTP 模式**：提示用户更新 `cookie.json` |
+| `ITEM_UNAVAILABLE` | 商品已下架 | 直接告知用户该商品不可售，跳过此候选 |
+| `SPEC_AMBIGUOUS` / `SKU_NOT_FOUND` | 规格标签未唯一命中 | 先跑 `specs <itemId>` 获取精确 `specId` / `skuId`，再重调 `detail` |
 
 ## 调用方式
 
@@ -95,14 +119,13 @@ node "<skill目录>/scripts/taobao.mjs" search "关键词" --limit 10
 # checkedCount,totalPriceText,totalDiscountText,submitTitle}。
 # 购物车价格是加购时点价，可能与当前实价不同——报价前仍应以 detail 核价为准。
 
-# 加入购物车（写操作；PC 网页端点 cart.taobao.com/add_cart_item.htm + 回读核对）
+# 加入购物车（写操作；mtop.trade.addBag 3.1 POST + 回读 query.bag 核对）
 ... cart-add <商品ID> [--sku-id <规格ID>] [--quantity 1]
-# 无规格商品不传 --sku-id；有规格商品传 specs 输出的 skuId（⚠️ sku 路径有开源
-# 参照但未实测，首次对 sku 商品加购建议加购后 cart-list 人工复核）。
-# 加购后自动回读 query.bag 核对：entryFound=true 为确认成功（meta.verification=
-# query-bag-confirmed）；quantity 为本次加入数量。重复加购同商品=数量累加。
-# 前提：Cookie 须含 _tb_token_（浏览器登录态自带）；响应 cartQuantity 是网关
-# 全量计数（含失效条目），与 cart-list 条目数不一致是常态，不要互相换算。
+# 无规格商品不传 --sku-id；有规格商品传 specs 输出的 skuId（已真机实测通过，
+# 走 mtop.trade.addBag 3.1 + cartFrom=taobao_client，完整支持单品与多 SKU 加购）。
+# 返回 cartId / cartQuantity，并自动回读 query.bag 核对：entryFound=true 为确认成功
+# （meta.verification=query-bag-confirmed）；重复加购同商品同规格=数量累加。
+# 响应 cartQuantity 是网关全量计数（含失效条目），与 cart-list 条目数不一致是常态。
 
 # 删除购物车条目（写操作，不可逆；mtop.trade.update.bag 4.0 + 回读核对，3 次请求）
 ... cart-remove <cartId>

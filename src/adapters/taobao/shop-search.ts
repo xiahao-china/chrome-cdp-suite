@@ -14,6 +14,7 @@ import { TaobaoError, checkAbort, getErrorCode, getErrorMessage } from '../../co
 import { runtimePaths } from '../../core/config.js';
 import { loadCookies, saveCookies, mergeSetCookies, cookieHeader, cookieSummary } from '../../core/cookie-store.js';
 import { reserveSlot, appendRequestLog, withOperationLog, parseEnvMs } from '../../core/mtop-client.js';
+import { isCdpTransport, createCdpFetchLike } from '../../core/cdp-transport.js';
 import { parsePriceFontMap, decodeEntities } from '../../core/shop-font.js';
 import { gbkEncode } from '../../core/gbk.js';
 import type {
@@ -191,7 +192,7 @@ export class ShopSearchAdapter {
     // 页面/搜索请求与 MTOP 网关共享全局限速占坑（跨进程令牌桶）。
     this.minIntervalMs = parseEnvMs(process.env.TAOBAO_MTOP_MIN_INTERVAL_MS, 10000);
     this.jitterMs = parseEnvMs(process.env.TAOBAO_MTOP_JITTER_MS, 5000);
-    this.fetch = options.fetch || (globalThis.fetch as unknown as FetchLike);
+    this.fetch = options.fetch || (isCdpTransport() ? createCdpFetchLike() : globalThis.fetch as unknown as FetchLike);
   }
 
   // 操作日志包装器：与 MtopAdapter.withLog 同构（旁路，写失败不影响查询）。
@@ -200,7 +201,7 @@ export class ShopSearchAdapter {
   }
 
   // 带 Cookie 的店铺域 GET：GBK 解码、Set-Cookie 回写、全局限速、请求日志。
-  async fetchPage(url: string, { referer, signal, pace = true }: { referer?: string; signal?: AbortSignal; pace?: boolean } = {}): Promise<string> {
+  async fetchPage(url: string, { referer, signal, pace = true, accept }: { referer?: string; signal?: AbortSignal; pace?: boolean; accept?: string } = {}): Promise<string> {
     checkAbort(signal);
     const store = await loadCookies(this.options.runtimeDir);
     const summary = cookieSummary(store);
@@ -209,7 +210,7 @@ export class ShopSearchAdapter {
     const waitMs = Date.now() - waitStart;
     const headers: Record<string, string> = {
       'User-Agent': USER_AGENT,
-      Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      Accept: accept || 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
       'Accept-Language': 'zh-CN,zh;q=0.9',
       Referer: referer || 'https://www.taobao.com/',
     };
@@ -243,8 +244,11 @@ export class ShopSearchAdapter {
     await saveCookies(store, this.options.runtimeDir);
     const buf = response.arrayBuffer ? await response.arrayBuffer() : new ArrayBuffer(0);
     const buffer = Buffer.from(buf);
-    const text = GBK.decode(buffer);
-    const location = response.headers.get?.('location') || '';
+    // CDP 通道响应体已由 Chrome 按 charset 正确解码（UTF-8），跳过 GBK 二次解码
+    const cdpDecoded = (response as { alreadyDecoded?: boolean }).alreadyDecoded;
+    const text = cdpDecoded ? new TextDecoder().decode(buffer) : GBK.decode(buffer);
+    // 浏览器自动跟随重定向：landing URL 由 x-final-url 回传（daemon /fetch）
+    const location = response.headers.get?.('location') || response.headers.get?.('x-final-url') || '';
     const captchaHit = isCaptcha(text) || /_____tmd_____|punish/i.test(location);
     const loginHit = !captchaHit && (isLoginWalled(text) || /login\.taobao\.com|login\.htm/i.test(location));
     await appendRequestLog(this.options.runtimeDir, {
@@ -339,7 +343,7 @@ export class ShopSearchAdapter {
         const url = `https://${shop.host}/i/asynSearch.htm?_ksTS=${ts}_1&callback=jsonp1&input_charset=gbk`
           + `&mid=w-${wid}-0&wid=${wid}&path=/search.htm&search=y&q=${query}`
           + `&s_from=newHeader&ssid=s5-e&search_type=item&sourceId=tb.item&qEncodeType=gbk&pageNo=${pageNo}`;
-        const raw = await this.fetchPage(url, { signal, referer: `https://${shop.host}/search.htm` });
+        const raw = await this.fetchPage(url, { signal, referer: `https://${shop.host}/search.htm`, accept: 'application/javascript, text/javascript, */*; q=0.01' });
         if (isCaptcha(raw)) throw new TaobaoError('RISK_CONTROL',
           'asynSearch 被风控拦截（TMD 滑块）。等待几分钟后重试；已有部分页数据时本次结果不返回。');
         if (isLoginWalled(raw)) {

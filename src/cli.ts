@@ -4,6 +4,7 @@ import { existsSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { failure, TaobaoError, getErrorCode, getErrorMessage } from './core/errors.js';
 import { loadCookies, saveCookies, mergeCookieString, cookieSummary, rootCookiePath } from './core/cookie-store.js';
+import { isCdpTransport } from './core/cdp-transport.js';
 import { MtopAdapter } from './adapters/taobao/mtop.js';
 import { ShopSearchAdapter } from './adapters/taobao/shop-search.js';
 import type {
@@ -18,7 +19,7 @@ import type {
   SpecInput,
 } from './types.js';
 
-const help = `淘宝查询：纯 HTTP MTOP 直连（零浏览器依赖，即用即调）
+const help = `淘宝查询：CDP 浏览器混合模式（默认，经守护进程在真实 Chrome 内发出）/ 纯 HTTP 直连（TAOBAO_TRANSPORT=http）
   taobao search <关键词> [--limit 20] [--page 1] [--sort default]
   taobao specs <商品ID>
   taobao detail <商品ID> --spec-id <规格ID> | --spec '{...}' | --labels '[...]' | --default [--reviews]
@@ -44,19 +45,23 @@ const help = `淘宝查询：纯 HTTP MTOP 直连（零浏览器依赖，即用�
       与结算汇总（勾选数/合计）。登录态接口，走 ecode=1。
   taobao cart-add <商品ID> [--sku-id <规格ID>] [--quantity 1]
       加入购物车（写操作）。无规格商品不传 --sku-id；有规格商品用 specs 输出的
-      skuId。加购后自动回读购物车核对（entryFound=true 为确认成功）。PC 网页
-      端点实现，需 Cookie 含 _tb_token_（浏览器登录态自带）。
+      skuId。走 mtop.trade.addBag 3.1 (POST)，加购后自动回读购物车核对
+      （entryFound=true 为确认成功，并返回 cartId）。
   taobao cart-remove <cartId>
       从购物车删除条目（写操作，不可逆）。cartId 用 cart-list 输出的条目 ID。
       走 mtop.trade.update.bag 4.0，删除后自动回读核对（entryGone=true 为确认
       成功）。共 3 次请求，全程走全局限速。
   taobao sync-cookie --cookie-string "a=b; c=d"   导入 Cookie（或 --stdin 从管道读入）
-首次使用：复制仓库根目录 cookie.example.json 为 cookie.json，把 cookie 字段替换成
-浏览器里 taobao.com 的完整 Cookie 字符串（获取方法见 README「配置 Cookie」）。
-cookie.json 只读不被程序改写；签名令牌自动续签，登录态失效时更新 cookie.json 即可
-（已存在 cookie.json 时 sync-cookie 仅刷新令牌缓存，登录态以 cookie.json 为准）。
-内置限速：相邻 MTOP 请求间隔 5–10 秒（跨进程生效）。错误细分：AUTH_REQUIRED = 登录态
-失效（更新 Cookie 后重试）；RISK_CONTROL = 风控拦截 RGV587（与登录态无关，程序刻意不
+CDP 守护进程（默认模式，无需 cookie.json）：
+  启动（无锁防重 + 后台常驻）：python tools/cdp_daemon.py
+  常用管理：--status 查看状态与诊断 | --stop 优雅停止 | --foreground 前台看日志
+  健康检查：GET http://127.0.0.1:19222/health（含 pid / cdp_mode / ws_connected / pages）
+  CDP 配置：TAOBAO_CDP_MODE=auto|active_port|endpoint，TAOBAO_CDP_ENDPOINT（默认 http://127.0.0.1:9222）
+  纯 HTTP 回退：设 TAOBAO_TRANSPORT=http，并复制 cookie.example.json 为 cookie.json 填入浏览器 Cookie
+  （cookie.json 只读不改写；已存在 cookie.json 时 sync-cookie 仅刷新 .runtime 签名令牌）。
+内置限速：CDP 模式由守护进程全局串行（读 3–5.5s / 写 4–7s 随机间隔）；HTTP 模式相邻 MTOP 请求
+间隔 10–15 秒（跨进程令牌桶）。错误细分：AUTH_REQUIRED = 登录态失效（CDP 模式在 Chrome 重新登录；
+HTTP 模式更新 Cookie 后重试）；RISK_CONTROL = 风控拦截 RGV587（与登录态无关，程序刻意不
 自动重试——等待几分钟并在浏览器正常访问一次 taobao.com 后再试；batch 中触发会立即终
 止剩余条目，避免带坏状态继续撞接口）。
 请求日志：.runtime/log/mtop-request-log.jsonl 每行记录一次真实请求（时间/接口/结果/等待与
@@ -139,12 +144,15 @@ async function mtopCommand(
   control: { signal: AbortSignal },
 ): Promise<CliEnvelope<unknown, OperationMeta>> {
   const runtimeDir = values['runtime-dir'] || null;
-  const store = await loadCookies(runtimeDir);
-  if (!cookieSummary(store).hasLoginState) {
-    throw new TaobaoError('AUTH_REQUIRED',
-      '尚未配置淘宝登录 Cookie。两种配置方式：'
-      + '1) 复制仓库根目录 cookie.example.json 为 cookie.json，把 cookie 字段替换为浏览器中 taobao.com 的完整 Cookie 字符串（F12 → Network → 任意请求 → Cookie 请求头）；'
-      + '2) 执行 taobao sync-cookie --cookie-string "name=value; ..."。详见 README「配置 Cookie」。');
+  // CDP 模式登录态由浏览器 Cookie 接管，本地 cookie.json 非必需；仅 HTTP 模式强制校验
+  if (!isCdpTransport()) {
+    const store = await loadCookies(runtimeDir);
+    if (!cookieSummary(store).hasLoginState) {
+      throw new TaobaoError('AUTH_REQUIRED',
+        '尚未配置淘宝登录 Cookie。两种配置方式：'
+        + '1) 复制仓库根目录 cookie.example.json 为 cookie.json，把 cookie 字段替换为浏览器中 taobao.com 的完整 Cookie 字符串（F12 → Network → 任意请求 → Cookie 请求头）；'
+        + '2) 执行 taobao sync-cookie --cookie-string "name=value; ..."。详见 README「配置 Cookie」。');
+    }
   }
   let timeoutMs: number | undefined;
   if (values.timeout !== undefined) {

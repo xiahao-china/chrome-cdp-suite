@@ -6,6 +6,7 @@ import { TaobaoError, checkAbort, getErrorCode, getErrorMessage } from './errors
 import { runtimePaths } from './config.js';
 import { loadCookies, saveCookies, cookieHeader, cookieSummary, mergeSetCookies } from './cookie-store.js';
 import { parseBody } from './json-body.js';
+import { isCdpTransport, cdpMtopRequest, createCdpFetchLike } from './cdp-transport.js';
 import type {
   CookieStore,
   FetchLike,
@@ -183,6 +184,8 @@ export async function reserveSlot(
   jitterMs: number,
   signal?: AbortSignal,
 ): Promise<void> {
+  // CDP 模式限速归口在守护进程侧（单并发 + 3-5.5s 随机抖动），CLI 侧跳过避免双重限速。
+  if (isCdpTransport()) return;
   if (!Number.isFinite(minIntervalMs) || minIntervalMs <= 0) return;
   checkAbort(signal);
   const path = pacingPath(runtimeDir);
@@ -210,7 +213,9 @@ export class MtopClient implements MtopClientLike {
       jitterMs: parseEnvMs(process.env.TAOBAO_MTOP_JITTER_MS, 5000),
       ...options,
     };
-    this.fetch = options.fetch || (globalThis.fetch as unknown as FetchLike);
+    // CDP 混合传输：默认走 cdp（经 daemon 在真实浏览器上下文发请求）；
+    // TAOBAO_TRANSPORT=http 显式回退旧纯 HTTP。adapter 侧经 this.fetch 引用同步受益。
+    this.fetch = options.fetch || (isCdpTransport() ? createCdpFetchLike() : globalThis.fetch as unknown as FetchLike);
     this.sessionWarmed = false;
   }
 
@@ -266,6 +271,34 @@ export class MtopClient implements MtopClientLike {
     { retry = 0, signal, extraParams = null, referer = null, probe = false, method = 'GET' }: MtopRequestOptions = {},
   ): Promise<Record<string, unknown>> {
     checkAbort(signal);
+    // ── CDP 混合传输分支：Cookie/签名/bx-* 全部由真实页面上下文接管，CLI 侧零指纹 ──
+    if (!probe && isCdpTransport()) {
+      const cdpStart = Date.now();
+      try {
+        const result = await cdpMtopRequest(api, version, data, {
+          signal, extraParams, referer, method, retry,
+        }, this.options.timeoutMs);
+        await appendRequestLog(this.options.runtimeDir, {
+          t: cdpStart, ts: new Date(cdpStart).toISOString(), api, v: version,
+          ...(retry ? { retry } : {}), transport: 'cdp', waitMs: 0,
+          ms: Date.now() - cdpStart, ok: true,
+        });
+        return result;
+      } catch (error: unknown) {
+        const code = getErrorCode(error, 'MTOP_ERROR');
+        await appendRequestLog(this.options.runtimeDir, {
+          t: cdpStart, ts: new Date(cdpStart).toISOString(), api, v: version,
+          ...(retry ? { retry } : {}), transport: 'cdp', waitMs: 0,
+          ms: Date.now() - cdpStart, ok: false, code,
+        });
+        // 令牌异常：lib-mtop 已在页面内重签过一次；仍失败时 GET 重试一次
+        const details = (error as { details?: { tokenRetry?: boolean } })?.details;
+        if (code === 'NETWORK_ERROR' && details?.tokenRetry && retry < 1 && String(method).toUpperCase() !== 'POST') {
+          return this.request(api, version, data, { retry: retry + 1, signal, extraParams, referer, method });
+        }
+        throw error;
+      }
+    }
     let store = await loadCookies(this.options.runtimeDir);
     if (!probe && (!store.cookies.cna || !store.cookies._m_h5_tk)) {
       await this.warmSession(store, signal);
@@ -339,7 +372,8 @@ export class MtopClient implements MtopClientLike {
     await saveCookies(store, this.options.runtimeDir);
     const rawText = response.text ? await response.text() : '';
     const parsed = parseBody(rawText) as { ret?: unknown; data?: Record<string, unknown> } | null;
-    const location = response.headers.get?.('location') || '';
+    // 浏览器自动跟随重定向：landing URL 由 x-final-url 回传（daemon /fetch），等价于 302 location
+    const location = response.headers.get?.('location') || response.headers.get?.('x-final-url') || '';
     // 网关有时不返回 JSON ret 而是直接下发 TMD 滑块/punish HTML 页或登录跳转：
     // 若笼统归为 MTOP_ERROR，会诱发 fetchCatalog 降级与 batch 继续撞接口，必须精准识别并熔断。
     if (!parsed) {
