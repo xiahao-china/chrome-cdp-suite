@@ -44,6 +44,7 @@ if (Test-Path $specDir) {
 }
 
 $taobaoCliSrc = Join-Path $root "taobao_cli"
+$assetsSrc = Join-Path $root "app\assets"
 
 Write-Host "[build] Packaging single-file executable with PyInstaller..."
 & $py -m PyInstaller `
@@ -67,7 +68,8 @@ Write-Host "[build] Packaging single-file executable with PyInstaller..."
     --collect-submodules "aiosqlite" `
     --collect-submodules "PIL" `
     --add-data "$taobaoCliSrc;taobao_cli" `
-    "app\launcher.py"
+    --add-data "$assetsSrc;app\assets" `
+    "run_launcher.py"
 
 if ($LASTEXITCODE -ne 0) {
     throw "PyInstaller failed with exit code $LASTEXITCODE"
