@@ -375,7 +375,14 @@ class BossService:
         )
         if need_detail_fallback:
             try:
-                raw_detail = await self.driver.fetch_job_detail(encrypt_job_id)
+                try:
+                    raw_detail = await self.driver.fetch_job_detail(
+                        encrypt_job_id,
+                        security_id=security_id,
+                        lid=lid,
+                    )
+                except TypeError:
+                    raw_detail = await self.driver.fetch_job_detail(encrypt_job_id)
                 zp_data = field_dict(raw_detail, "zpData")
                 parsed_detail = parse_job_detail_payload(
                     zp_data, fallback_security_id=security_id

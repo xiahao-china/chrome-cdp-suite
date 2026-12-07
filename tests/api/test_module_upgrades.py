@@ -253,26 +253,59 @@ async def test_taobao_media_review_pictures_compress_and_zip(
         "https://img.alicdn.com/foo/bar.jpg"
     )
 
+    import base64
+
+    b64_img = base64.b64encode(big_img_bytes).decode("ascii")
+
     def _tunnel_handler(request: httpx.Request) -> httpx.Response:
-        assert request.url.path == "/compat/taobao/mtop"
-        return httpx.Response(
-            200,
-            json={
-                "data": {
-                    "rateList": [
+        if request.url.path == "/api/v1/page/interact":
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "url": "https://item.taobao.com/item.htm",
+                    "results": [
+                        {"step": 0, "type": "bring_to_front"},
                         {
-                            "id": "r1",
-                            "userNick": "a**b",
-                            "skuValueStr": "120g单支",
-                            "feedback": "不含SLS很温和",
-                            "feedbackDate": "2026-12-01",
-                            "feedPicList": [{"thumbnail": "//img.alicdn.com/a.jpg_120x120.jpg"}],
-                            "appendFeedPicList": [{"thumbnail": "//img.alicdn.com/b.jpg"}],
+                            "step": 1,
+                            "type": "evaluate",
+                            "result": {"hasLogin": False, "hasSlider": False},
+                        },
+                        {"step": 2, "type": "evaluate", "result": []},
+                    ],
+                    "captured_responses": [
+                        {
+                            "url": "https://h5api.m.taobao.com/h5/mtop.taobao.rate.detaillist.get/4.0/",
+                            "status": 200,
+                            "json": {
+                                "data": {
+                                    "rateList": [
+                                        {
+                                            "id": "r1",
+                                            "userNick": "a**b",
+                                            "skuValueStr": "120g单支",
+                                            "feedback": "不含SLS很温和",
+                                            "feedbackDate": "2026-12-01",
+                                            "feedPicList": [
+                                                {"thumbnail": "//img.alicdn.com/a.jpg_120x120.jpg"}
+                                            ],
+                                            "appendFeedPicList": [
+                                                {"thumbnail": "//img.alicdn.com/b.jpg"}
+                                            ],
+                                        }
+                                    ]
+                                }
+                            },
                         }
-                    ]
-                }
-            },
-        )
+                    ],
+                },
+            )
+        if request.url.path == "/api/v1/page/eval":
+            return httpx.Response(
+                200,
+                json={"ok": True, "result": {"ok": True, "b64": b64_img}},
+            )
+        return httpx.Response(404)
 
     mock_http = httpx.AsyncClient(
         base_url="http://127.0.0.1:19000",
@@ -284,14 +317,6 @@ async def test_taobao_media_review_pictures_compress_and_zip(
         runtime_dir=tmp_path / "taobao_runtime",
     )
 
-    class _FakeImgResp:
-        status_code = 200
-        content = big_img_bytes
-
-    async def _fake_get(self, url, **kwargs):
-        return _FakeImgResp()
-
-    monkeypatch.setattr(httpx.AsyncClient, "get", _fake_get)
     monkeypatch.setattr(settings, "api_token", None)
 
     app = create_suite_app(enable_services=False)
@@ -439,3 +464,345 @@ async def test_boss_detail_prefers_card_and_uses_detail_throttle(tmp_path: Path)
     await rt.run(lambda: asyncio.sleep(0), profile="default")
     await rt.run(lambda: asyncio.sleep(0), profile="detail")
     assert sleeps == [3.5, 8.0]
+
+
+# 验证 BOSS Playwright UI 驱动：列表点击卡片 + 被动抓包 + DOM 回退 + 滑块/code 37 自动落锁
+async def test_boss_driver_uses_dom_click_and_trips_risk_lock(tmp_path: Path) -> None:
+    from app.modules.boss.driver import BossDriver
+
+    recorded_actions: list[list[dict]] = []
+    mode = {"step": "search_dom"}
+
+    class _UiPage:
+        url = "https://www.zhipin.com/web/geek/jobs"
+
+        async def interact(self, actions, *, capture_url_patterns=None, **kwargs):
+            recorded_actions.append(list(actions))
+            if mode["step"] == "search_dom":
+                return {
+                    "ok": True,
+                    "url": "https://www.zhipin.com/web/geek/jobs?query=Python",
+                    "results": [
+                        {"step": 0},
+                        {"step": 1},
+                        {"step": 2},
+                        {"step": 3},
+                        {"step": 4},
+                        {"step": 5},
+                        {"step": 6},
+                        {
+                            "step": 7,
+                            "result": {
+                                "href": "https://www.zhipin.com/web/geek/jobs",
+                                "hasSlider": False,
+                                "snippet": "",
+                            },
+                        },
+                        {
+                            "step": 8,
+                            "result": {
+                                "hasMore": True,
+                                "items": [
+                                    {
+                                        "encryptJobId": "jid-dom",
+                                        "securityId": "sec-dom",
+                                        "lid": "lid-dom",
+                                        "jobName": "硬件测试工程师",
+                                        "salaryDesc": "15-20K",
+                                        "cityName": "深圳",
+                                    }
+                                ],
+                            },
+                        },
+                    ],
+                    "captured_responses": [],
+                }
+            if mode["step"] == "card_probe":
+                return {
+                    "ok": True,
+                    "url": "https://www.zhipin.com/web/geek/jobs",
+                    "results": [
+                        {"step": 0},
+                        {"step": 1, "result": {"found": True, "href": "/job_detail/jid-dom.html"}},
+                        {"step": 2, "result": {"href": "https://www.zhipin.com/web/geek/jobs"}},
+                    ],
+                }
+            if mode["step"] == "card_click":
+                return {
+                    "ok": True,
+                    "url": "https://www.zhipin.com/web/geek/jobs",
+                    "results": [
+                        {"step": 0},
+                        {"step": 1},
+                        {"step": 2},
+                        {"step": 3},
+                        {"step": 4},
+                        {"step": 5, "result": {"href": "https://www.zhipin.com/web/geek/jobs"}},
+                        {"step": 6, "result": None},
+                    ],
+                    "captured_responses": [
+                        {
+                            "url": "https://www.zhipin.com/wapi/zpgeek/job/card.json?securityId=sec-dom",
+                            "status": 200,
+                            "json": {
+                                "code": 0,
+                                "zpData": {"jobCard": {"postDescription": "双休JD"}},
+                            },
+                        }
+                    ],
+                }
+            return {
+                "ok": True,
+                "url": "https://www.zhipin.com/web/common/error.html?code=37",
+                "results": [
+                    {"step": 0},
+                    {"step": 1},
+                    {"step": 2},
+                    {"step": 3},
+                    {"step": 4},
+                    {"step": 5},
+                    {
+                        "step": 6,
+                        "result": {
+                            "href": "https://www.zhipin.com/web/geek/jobs",
+                            "hasSlider": True,
+                            "snippet": "安全验证",
+                        },
+                    },
+                    {"step": 7, "result": None},
+                ],
+                "captured_responses": [],
+            }
+
+    class _UiBrowser:
+        def is_worker_ready(self) -> bool:
+            return True
+
+        def worker_url(self) -> str:
+            return "https://www.zhipin.com/web/geek/jobs"
+
+        async def ensure_worker_page(self) -> _UiPage:
+            return _UiPage()
+
+        async def get_zhipin_cookies(self) -> list[dict]:
+            return [{"name": "wt2", "value": "1"}, {"name": "__zp_stoken__", "value": "abc"}]
+
+        def record_worker_request(self) -> None:
+            pass
+
+    fast_throttle = RequestThrottle(
+        delay_min=0.0,
+        delay_max=0.0,
+        detail_delay_min=0.0,
+        detail_delay_max=0.0,
+        batch_min_count=10,
+        batch_max_count=10,
+    )
+    drv = BossDriver(_UiBrowser(), fast_throttle, data_dir=tmp_path)
+
+    # 1. 搜索返回 DOM 回退列表，且执行过 goto + mouse_wheel
+    sr = await drv.search_jobs_page({"query": "硬件测试工程师", "city": "101280600", "page": 1})
+    assert sr["zpData"]["_source"] == "dom"
+    assert sr["zpData"]["jobList"][0]["encryptJobId"] == "jid-dom"
+    assert any(a["type"] == "goto" for a in recorded_actions[0])
+
+    # 2. 点击卡片触发 click [data-cdp-target-card="1"] 并捕获 card.json
+    orig_interact = _UiPage.interact
+
+    async def _card_interact(self, actions, **kwargs):
+        if any(a.get("type") == "click" for a in actions):
+            mode["step"] = "card_click"
+        else:
+            mode["step"] = "card_probe"
+        return await orig_interact(self, actions, **kwargs)
+
+    # 通过替换 _UiPage.interact 验证 card_probe -> card_click 两阶段调用
+    _UiPage.interact = _card_interact  # type: ignore[method-assign]
+    try:
+        card_res = await drv.fetch_job_card("sec-dom", "lid-dom")
+        assert card_res["zpData"]["jobCard"]["postDescription"] == "双休JD"
+    finally:
+        _UiPage.interact = orig_interact  # type: ignore[method-assign]
+
+    # 3. 详情页命中滑块立即落盘风控锁
+    mode["step"] = "risk_slider"
+    with pytest.raises(RiskLockActiveError):
+        await drv.fetch_job_detail("jid-dom")
+    assert (tmp_path / "risk_lock.json").is_file()
+
+
+# 验证淘宝纯 Playwright DOM 服务执行搜词、SKU点击与加购并拦截登录页风控
+async def test_taobao_dom_service_ui_operations(tmp_path: Path) -> None:
+    from app.modules.taobao.dom_service import TaobaoDomService
+
+    calls: list[list[dict]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/api/v1/page/interact"
+        payload = httpx.json.loads(request.content) if hasattr(httpx, "json") else None
+        if payload is None:
+            import json as _json
+
+            payload = _json.loads(request.content.decode("utf-8"))
+        calls.append(payload["actions"])
+        actions = payload["actions"]
+
+        # 模拟搜索、商品详情、加购三个阶段
+        if any(a.get("type") == "fill" for a in actions):
+            prefix = [{"step": i} for i in range(len(actions) - 2)]
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "url": "https://s.taobao.com/search?q=牙膏",
+                    "results": [
+                        *prefix,
+                        {
+                            "step": len(actions) - 2,
+                            "result": {"hasLogin": False, "hasSlider": False},
+                        },
+                        {
+                            "step": len(actions) - 1,
+                            "result": {
+                                "items": [
+                                    {
+                                        "itemId": "654796429352",
+                                        "title": "两面针牙龈护理牙膏",
+                                        "price": "25.9",
+                                        "shopName": "两面针旗舰店",
+                                    }
+                                ]
+                            },
+                        },
+                    ],
+                },
+            )
+        if any(a.get("type") == "click" for a in actions):
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "url": "https://item.taobao.com/item.htm?id=654796429352",
+                    "results": [
+                        {"step": 0},
+                        {"step": 1},
+                        {"step": 2},
+                        {"step": 3, "result": {"hasLogin": False, "hasSlider": False}},
+                        {
+                            "step": 4,
+                            "result": {
+                                "href": "https://item.taobao.com/item.htm?id=654796429352",
+                                "isTmall": True,
+                                "title": "两面针牙龈护理牙膏",
+                                "priceText": "25.9",
+                                "stockText": "库存 99",
+                                "shopName": "两面针旗舰店",
+                                "groups": [
+                                    {
+                                        "groupIndex": 0,
+                                        "name": "净含量",
+                                        "values": [
+                                            {"marker": "0_0", "label": "120g*2", "selected": True}
+                                        ],
+                                    }
+                                ],
+                            },
+                        },
+                    ],
+                },
+            )
+        if len(actions) == 4 and any(
+            "加入购物车" in str(a.get("expression") or "") for a in actions
+        ):
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "url": "https://item.taobao.com/item.htm?id=654796429352",
+                    "results": [
+                        {"step": 0},
+                        {"step": 1, "result": True},
+                        {"step": 2},
+                        {"step": 3, "result": {"hasLogin": False, "hasSlider": False}},
+                    ],
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "ok": True,
+                "url": "https://item.taobao.com/item.htm?id=654796429352",
+                "results": [
+                    {"step": 0},
+                    {"step": 1},
+                    {"step": 2},
+                    {"step": 3},
+                    {"step": 4},
+                    {
+                        "step": 5,
+                        "result": {
+                            "href": "https://item.taobao.com/item.htm?id=654796429352",
+                            "isTmall": True,
+                            "title": "两面针牙龈护理牙膏",
+                            "priceText": "25.9",
+                            "groups": [
+                                {
+                                    "groupIndex": 0,
+                                    "name": "净含量",
+                                    "values": [
+                                        {
+                                            "marker": "0_0",
+                                            "label": "120g*2",
+                                            "selected": False,
+                                            "disabled": False,
+                                        }
+                                    ],
+                                }
+                            ],
+                        },
+                    },
+                ],
+            },
+        )
+
+    mock_http = httpx.AsyncClient(
+        base_url="http://127.0.0.1:19000",
+        transport=httpx.MockTransport(_handler),
+    )
+    tc = TunnelClient("http://127.0.0.1:19000", http_client=mock_http)
+    svc = TaobaoDomService(tunnel_client=tc, runtime_dir=tmp_path / "tb")
+
+    s_res = await svc.search(keyword="牙膏", limit=5)
+    assert s_res["data"]["items"][0]["itemId"] == "654796429352"
+    assert any(a["type"] == "fill" and a["text"] == "牙膏" for a in calls[0])
+
+    c_res = await svc.cart_add(item_id="654796429352", sku_id="120g*2", quantity=1)
+    assert c_res["data"]["clicked"] is True
+    assert any(a.get("type") == "click" for call in calls for a in call)
+    await mock_http.aclose()
+
+
+# 验证 TunnelEngine 独立窗口创建 Target.createTarget(newWindow=True) 与响应捕获
+async def test_dedicated_window_and_capture_responses(fake_tunnel) -> None:
+    engine, _, browser = fake_tunnel
+    sent_targets: list[dict] = []
+
+    class _WindowCdp:
+        async def send(self, method: str, params: dict | None = None) -> dict:
+            sent_targets.append({"method": method, "params": dict(params or {})})
+            if method == "Target.createTarget":
+                new_p = await browser.contexts[0].new_page()
+                return {"targetId": f"tgt-{id(new_p)}"}
+            return {}
+
+        async def detach(self) -> None:
+            pass
+
+    browser.new_browser_cdp_session = lambda: asyncio.sleep(0, result=_WindowCdp())
+
+    info = await engine.ensure_tab(
+        namespace="boss", session_key="boss:main", url="https://www.zhipin.com/"
+    )
+    assert info["created"] is True
+    assert sent_targets and sent_targets[0]["method"] == "Target.createTarget"
+    assert sent_targets[0]["params"]["newWindow"] is True

@@ -178,7 +178,7 @@ class TunnelService:
             self._handle_error(exc, namespace=req.namespace)
             raise
 
-    # 执行高层页面交互（含上传附件与双保险下载）
+    # 执行高层页面交互（含上传附件、双保险下载与被动网络响应捕获）
     async def interact_on_page(self, req: PageInteractRequest) -> dict[str, Any]:
         try:
             actions = [a.model_dump(exclude_none=True) for a in req.actions]
@@ -189,6 +189,10 @@ class TunnelService:
                 actions=actions,
                 allowed_download_root=self.download_root,
                 timeout_ms=req.timeout_ms,
+                capture_url_patterns=req.capture_url_patterns,
+                bring_to_front=req.bring_to_front,
+                is_sensitive=req.is_sensitive,
+                skip_pace=req.skip_pace,
             )
         except Exception as exc:
             self._handle_error(exc, namespace=req.namespace)

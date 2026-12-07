@@ -1,28 +1,25 @@
-# BOSS 直聘浏览器上下文执行驱动：
+# BOSS 直聘 Playwright 真实页面操作驱动（零手搓 HTTP/fetch）：
 # 核心原则：
-# 1. 严格只读：所有请求必须命中 ALLOWED_READ_PATHS 白名单，绝不执行任何写操作
-# 2. 零 httpx / 零 headless：全部请求都在日常 Chrome 的 https://www.zhipin.com Worker 页内
-#    通过 fetch(..., { credentials: 'include' }) 执行，天然复用真实 TLS 指纹与 __zp_stoken__
-# 3. 风控硬拦截：每次请求前检查 data/risk_lock.json；响应命中 code 37 / 31 / 32 / 35 / 36 / 38
-#    或 HTTP 403 / 安全验证页时立即原子写盘锁定并抛 RiskLockActiveError
+# 1. 严格只读：仅导航搜索页、点击列表卡片或访问职位详情页，绝不触发打招呼/投递等写操作
+# 2. 真实 UI 驱动：在独立监督 Chrome 窗口内通过 Playwright goto / fill / click / scroll 操作页面，
+#    由 BOSS 网页自身 JS 维护 __zp_stoken__ 与请求签名；同时被动监听页面自身触发的 XHR 响应，
+#    若未捕获到 JSON 则自动降级解析渲染后的 DOM 正文
+# 3. 风控硬拦截：每次操作前检查 data/risk_lock.json；页面跳转到安全验证页/登录受限页，
+#    或捕获响应命中 code 37 / 31 / 32 / 35 / 36 / 38 / 403 时立即原子落盘锁定
 
 from __future__ import annotations
 
 import logging
-import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
+from urllib.parse import urlencode
 
 from app.modules.boss.protocol import (
-    DETAIL_URL,
-    JOB_CARD_URL,
-    SEARCH_URL,
-    USER_INFO_URL,
+    BASE_URL,
     WEB_GEEK_JOB_URL,
     detect_risk_page,
     detect_risk_response,
-    ensure_read_only_url,
     is_platform_success_code,
     response_message,
 )
@@ -37,111 +34,182 @@ from app.modules.boss.throttle import RequestThrottle
 
 logger = logging.getLogger(__name__)
 
-# 注入到 BOSS Worker 页内执行的同域 fetch 脚本（使用真实浏览器 Cookie 与凭证）
-_FETCH_SCRIPT = r"""
-async ({method, url, params, data, referer, timeoutMs, traceId}) => {
-    const controller = new AbortController();
-    let timer;
-    const deadline = new Promise((_, reject) => {
-        timer = setTimeout(() => {
-            controller.abort();
-            reject(new Error('browser fetch deadline exceeded'));
-        }, timeoutMs);
-    });
-    try {
-        return await Promise.race([deadline, (async () => {
-            let fetchUrl = url;
-            if (params && Object.keys(params).length > 0) {
-                const sp = new URLSearchParams();
-                for (const [k, v] of Object.entries(params)) {
-                    if (v !== null && v !== undefined) sp.append(k, String(v));
-                }
-                const qs = sp.toString();
-                if (qs) fetchUrl = url + '?' + qs;
-            }
+_RISK_DOM_EXPR = r"""
+() => {
+    const href = location.href || '';
+    const title = document.title || '';
+    const rawBody = document.body && document.body.innerText ? document.body.innerText : '';
+    const text = rawBody.slice(0, 1500);
+    const sliderSel = [
+        '.verify-slider', '#verify-slider', '.geetest_widget', '.nc-container', '.captcha-box'
+    ].join(', ');
+    const hasSlider = Boolean(document.querySelector(sliderSel));
+    return { href, title, snippet: text, hasSlider };
+}
+"""
 
-            const options = {
-                method: method,
-                signal: controller.signal,
-                credentials: 'include',
-                headers: {
-                    'Accept': 'application/json, text/plain, */*',
-                    'Referer': referer,
-                    'X-Requested-With': 'XMLHttpRequest',
-                    'traceid': traceId,
-                },
-            };
+_EXTRACT_SEARCH_DOM_JS = r"""
+() => {
+    const cards = Array.from(document.querySelectorAll('.job-card-wrapper, li.job-card-wrap'));
+    const items = [];
+    for (const card of cards) {
+        const linkEl = card.querySelector('a.job-card-left, a[href*="/job_detail/"]');
+        const href = linkEl ? (linkEl.getAttribute('href') || '') : '';
+        const jobMatch = /\/job_detail\/([^/.?]+)\.html/i.exec(href);
+        const encryptJobId = jobMatch ? jobMatch[1] : '';
+        let securityId = '';
+        let lid = '';
+        try {
+            const u = new URL(href, location.origin);
+            securityId = u.searchParams.get('securityId') || '';
+            lid = u.searchParams.get('lid') || '';
+        } catch (_e) {}
+        if (!encryptJobId && !securityId) continue;
 
-            if (method === 'POST' && data) {
-                options.headers['Content-Type'] = 'application/x-www-form-urlencoded';
-                const formData = new URLSearchParams();
-                for (const [k, v] of Object.entries(data)) {
-                    formData.append(k, v === null || v === undefined ? '' : String(v));
-                }
-                options.body = formData.toString();
-            }
-
-            const resp = await fetch(fetchUrl, options);
-            const contentType = resp.headers.get('Content-Type') || '';
-            if (resp.status === 403) {
-                return {
-                    code: 36,
-                    message: 'HTTP 403 forbidden',
-                    zpData: {},
-                    __bridge_security_response__: {
-                        http_status: 403,
-                        url: resp.url,
-                        content_type: contentType,
-                        body_snippet: '',
-                    },
-                };
-            }
-            if (resp.status === 429) {
-                return {
-                    code: 9,
-                    message: 'HTTP 429 rate limited',
-                    zpData: {},
-                };
-            }
-            const body = await resp.text();
-            try {
-                const parsed = JSON.parse(body);
-                if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-                    for (const key of Object.keys(parsed)) {
-                        if (key.startsWith('__bridge_')) delete parsed[key];
-                    }
-                    return parsed;
-                }
-                return {code: -1, message: 'response JSON is not an object', zpData: {}};
-            } catch (_err) {
-                return {
-                    code: -1,
-                    message: 'response is not JSON',
-                    zpData: {},
-                    __bridge_security_response__: {
-                        http_status: resp.status,
-                        url: resp.url,
-                        content_type: contentType,
-                        body_snippet: body.slice(0, 1200),
-                    },
-                };
-            }
-        })()]);
-    } catch (err) {
-        return {
-            code: -1,
-            message: String(err && err.message ? err.message : err),
-            zpData: {},
-            __bridge_request_error__: true,
+        const txt = (sel) => {
+            const el = card.querySelector(sel);
+            return el ? (el.textContent || '').replace(/\s+/g, ' ').trim() : '';
         };
-    } finally {
-        clearTimeout(timer);
+        const title = txt('.job-name');
+        const salaryDesc = txt('.salary');
+        const areaText = txt('.job-area, .job-area-wrapper');
+        const parts = areaText.split(/[·\s]+/).filter(Boolean);
+        const cityName = parts[0] || '';
+        const areaDistrict = parts[1] || '';
+        const tagEls = Array.from(card.querySelectorAll('.tag-list li, .job-tag-icon ~ span'));
+        const tags = tagEls
+            .map((el) => (el.textContent || '').replace(/\s+/g, ' ').trim())
+            .filter(Boolean);
+        const welfareText = txt('.info-desc');
+        const welfareList = welfareText
+            ? welfareText.split(/[，,、]/).map((s) => s.trim()).filter(Boolean)
+            : [];
+        const brandName = txt('.company-name a, .company-name');
+        const compTags = Array.from(card.querySelectorAll('.company-tag-list li')).map((el) =>
+            (el.textContent || '').replace(/\s+/g, ' ').trim()
+        ).filter(Boolean);
+        const bossName = txt('.info-public');
+        const bossOnline = Boolean(card.querySelector('.boss-online-tag, .boss-online-icon'));
+
+        items.push({
+            encryptJobId,
+            securityId,
+            lid,
+            jobName: title,
+            salaryDesc,
+            cityName,
+            areaDistrict,
+            jobExperience: tags[0] || '',
+            jobDegree: tags[1] || '',
+            skills: tags.slice(2),
+            welfareList,
+            jobLabels: tags,
+            brandName,
+            brandIndustry: compTags[0] || '',
+            brandScaleName: compTags[compTags.length - 1] || '',
+            bossName,
+            bossOnline,
+        });
     }
+    const nextBtn = document.querySelector('.options-pages a:last-child, .ui-icon-arrow-right');
+    const hasMore = Boolean(nextBtn && !nextBtn.classList.contains('disabled'));
+    return {
+        href: location.href,
+        count: items.length,
+        hasMore,
+        items,
+    };
+}
+"""
+
+_MARK_CARD_BY_ID_JS = r"""
+({ securityId, lid }) => {
+    document
+        .querySelectorAll('[data-cdp-target-card]')
+        .forEach((el) => el.removeAttribute('data-cdp-target-card'));
+    const cards = Array.from(document.querySelectorAll('.job-card-wrapper, li.job-card-wrap'));
+    for (const card of cards) {
+        const a = card.querySelector('a.job-card-left, a[href*="/job_detail/"]');
+        const href = a ? (a.getAttribute('href') || '') : '';
+        if (securityId && href.includes(securityId)) {
+            card.setAttribute('data-cdp-target-card', '1');
+            return { found: true, href };
+        }
+        if (lid && href.includes(lid)) {
+            card.setAttribute('data-cdp-target-card', '1');
+            return { found: true, href };
+        }
+    }
+    return { found: false, href: '' };
+}
+"""
+
+_EXTRACT_CARD_PANE_DOM_JS = r"""
+() => {
+    const pane = document.querySelector('.job-detail-box, .job-detail-container, .job-detail-body');
+    if (!pane) return null;
+    const txt = (sel) => {
+        const el = pane.querySelector(sel);
+        return el ? (el.innerText || el.textContent || '').trim() : '';
+    };
+    const jobName = txt('.job-name, .name');
+    const salaryDesc = txt('.salary');
+    const postDescription = txt('.job-sec-text, .job-detail-section .desc');
+    const bossTitle = txt('.boss-info-attr, .job-boss-info .name');
+    const activeTimeDesc = txt('.boss-active-time');
+    const address = txt('.job-address-desc, .location-address');
+    const brandName = txt('.company-name, .sider-company .company-name');
+    const tags = Array.from(pane.querySelectorAll('.tag-list li, .job-keyword-list li'))
+        .map((el) => (el.textContent || '').replace(/\s+/g, ' ').trim())
+        .filter(Boolean);
+    if (!postDescription && !jobName) return null;
+    return {
+        jobName,
+        salaryDesc,
+        postDescription,
+        bossTitle,
+        activeTimeDesc,
+        address,
+        brandName,
+        jobLabels: tags,
+    };
+}
+"""
+
+_EXTRACT_DETAIL_PAGE_DOM_JS = r"""
+() => {
+    const txt = (sel) => {
+        const el = document.querySelector(sel);
+        return el ? (el.innerText || el.textContent || '').trim() : '';
+    };
+    const jobName = txt('.job-banner .name h1, .job-banner .name');
+    const salaryDesc = txt('.job-banner .salary, .salary');
+    const postDescription = txt('.job-sec-text, .detail-section-item .text');
+    const address = txt('.location-address, .job-address-desc');
+    const brandName = txt('.sider-company .company-name a, .sider-company .company-name');
+    const activeTimeDesc = txt('.boss-active-time');
+    const bossName = txt('.job-boss-info h2.name, .boss-info .name');
+    const bossTitle = txt('.job-boss-info .boss-info-attr');
+    const tags = Array.from(document.querySelectorAll('.job-banner p span, .job-keyword-list li'))
+        .map((el) => (el.textContent || '').replace(/\s+/g, ' ').trim())
+        .filter(Boolean);
+    return {
+        href: location.href,
+        jobName,
+        salaryDesc,
+        postDescription,
+        address,
+        brandName,
+        activeTimeDesc,
+        bossName,
+        bossTitle,
+        skills: tags,
+    };
 }
 """
 
 
-# 平台非风控业务错误异常（如限流 code 9 或接口返回非 0 业务码）
+# 平台非风控业务错误异常（如限流 code 9 或定位失败）
 class BossApiError(RuntimeError):
     # 初始化平台错误码与消息
     def __init__(
@@ -163,7 +231,47 @@ class BossSessionSnapshot:
     worker_url: str | None
 
 
-# 在已附着的 Chrome Worker 页内执行只读 BOSS 请求并统一处理风控锁与限速
+# 判断页面风险响应文本关键字
+def _detect_dom_risk(dom_info: dict[str, Any] | None, final_url: str) -> dict[str, Any] | None:
+    page_risk = detect_risk_page(url=final_url)
+    if page_risk is not None:
+        return page_risk
+    if not isinstance(dom_info, dict):
+        return None
+    href = str(dom_info.get("href") or final_url or "")
+    page_risk2 = detect_risk_page(url=href, body=str(dom_info.get("snippet") or ""))
+    if page_risk2 is not None:
+        return page_risk2
+    if dom_info.get("hasSlider"):
+        return {
+            "reason": "SLIDER_CAPTCHA_DOM",
+            "platform_code": 36,
+            "message": "页面检测到滑块安全验证控件，请在日常 Chrome 手动完成验证",
+            "source_path": href.split("?", 1)[0],
+        }
+    return None
+
+
+# 从 interact 返回的 captured_responses 中提取匹配 URL 的 JSON 载荷
+def _pick_captured_json(resp: dict[str, Any], path_fragment: str) -> dict[str, Any] | None:
+    for item in reversed(resp.get("captured_responses") or []):
+        if path_fragment in str(item.get("url") or ""):
+            if int(item.get("status") or 0) == 403:
+                return {
+                    "code": 36,
+                    "message": "HTTP 403 forbidden",
+                    "zpData": {},
+                    "__bridge_security_response__": {"http_status": 403, "url": item.get("url")},
+                }
+            if int(item.get("status") or 0) == 429:
+                return {"code": 9, "message": "HTTP 429 rate limited", "zpData": {}}
+            payload = item.get("json")
+            if isinstance(payload, dict):
+                return payload
+    return None
+
+
+# 在独立监督 Chrome 窗口内通过 Playwright UI 操作驱动只读 BOSS 直聘查询
 class BossDriver:
     # 注入浏览器管理器、节流器与数据目录
     def __init__(
@@ -179,7 +287,7 @@ class BossDriver:
         self.data_dir = data_dir
         self.request_timeout_ms = request_timeout_ms
 
-    # 检查当前浏览器上下文中的登录态与 __zp_stoken__ 存在性（绝不返回明文凭据）
+    # 检查当前浏览器上下文中的登录态与 __zp_stoken__ 存在性（零网络请求）
     async def inspect_session(self) -> BossSessionSnapshot:
         cookies = await self.browser.get_zhipin_cookies()
         stoken_hash = stoken_hash_from_cookies(cookies)
@@ -223,32 +331,83 @@ class BossDriver:
         logger.error("触发 BOSS 风控锁并落盘：%s (code=%s)", reason, platform_code)
         raise RiskLockActiveError(
             f"BOSS 直聘触发风控拦截（{reason}，code={platform_code}）：{message}。"
-            "已立即写入本地风控锁并阻断后续请求，请在日常 Chrome 手动完成验证后显式解锁。",
+            "已立即写入本地风控锁并阻断后续操作，请在日常 Chrome 手动完成验证后显式解锁。",
             lock=lock,
             request_sent=True,
         )
 
-    # 在 Worker 页中执行单次只读 fetch（带风控预检、单并发慢节奏限速与响应风控拦截）
-    async def fetch_read_json(
+    # 校验页面与响应风控状态；命中风险码立即锁定，命中限流抛 BossApiError(rate_limited=True)
+    async def _validate_payload_and_risk(
         self,
-        method: str,
-        url: str,
+        payload: dict[str, Any] | None,
         *,
-        params: dict[str, Any] | None = None,
-        data: dict[str, Any] | None = None,
-        referer: str = WEB_GEEK_JOB_URL,
-        throttle_profile: Literal["default", "detail"] = "default",
-    ) -> dict[str, Any]:
-        ensure_read_only_url(url)
-        # 1. 发请求前先检查本地风控锁（fail-closed）
+        dom_risk: dict[str, Any] | None,
+    ) -> None:
+        if dom_risk is not None:
+            await self._trip_risk_lock(
+                reason=dom_risk["reason"],
+                platform_code=dom_risk["platform_code"],
+                message=dom_risk["message"],
+                source_path=dom_risk.get("source_path"),
+            )
+        if not isinstance(payload, dict):
+            return
+        risk = detect_risk_response(payload)
+        if risk is not None:
+            await self._trip_risk_lock(
+                reason=risk["reason"],
+                platform_code=risk["platform_code"],
+                message=risk["message"],
+                source_path=risk.get("source_path"),
+            )
+        code = payload.get("code")
+        if code in (9, "9"):
+            raise BossApiError(
+                response_message(payload) or "触发 BOSS 平台限流 (code 9)，请稍后再试",
+                code=9,
+                rate_limited=True,
+            )
+        if code is not None and not is_platform_success_code(code):
+            raise BossApiError(
+                response_message(payload) or f"BOSS 页面接口返回异常业务码: {code}",
+                code=int(code) if isinstance(code, int) and not isinstance(code, bool) else None,
+            )
+
+    # 构建真实浏览器搜索 URL（仅含非空筛选参数，贴近网页地址栏）
+    @staticmethod
+    def _build_search_url(form_data: dict[str, Any]) -> str:
+        allowed_keys = (
+            "city",
+            "query",
+            "salary",
+            "experience",
+            "degree",
+            "scale",
+            "stage",
+            "industry",
+            "jobType",
+            "page",
+        )
+        qs_params: dict[str, Any] = {}
+        for k in allowed_keys:
+            val = form_data.get(k)
+            if val is not None and str(val).strip():
+                if k == "page" and str(val).strip() == "1":
+                    continue
+                qs_params[k] = str(val).strip()
+        return f"{WEB_GEEK_JOB_URL}?{urlencode(qs_params)}" if qs_params else WEB_GEEK_JOB_URL
+
+    # 通过 Playwright UI 打开并操作 BOSS 搜索页，捕获页面自身 joblist.json 或降级读 DOM
+    async def search_jobs_page(self, form_data: dict[str, Any]) -> dict[str, Any]:
         raise_if_locked(self.data_dir)
+        search_url = self._build_search_url(form_data)
+        target_page = int(form_data.get("page") or 1)
+        query_kw = str(form_data.get("query") or "").strip()
 
         async def _execute() -> dict[str, Any]:
-            # 进入互斥锁后再次确认风控锁，避免排队期间前一个请求刚触发风控
             raise_if_locked(self.data_dir)
             page = await self.browser.ensure_worker_page()
 
-            # 检查当前 Worker 页本身是否已被平台重定向到安全验证或 403 受限页
             page_risk = detect_risk_page(url=str(getattr(page, "url", "") or ""))
             if page_risk is not None:
                 await self._trip_risk_lock(
@@ -258,84 +417,245 @@ class BossDriver:
                     source_path=page_risk.get("source_path"),
                 )
 
-            payload = {
-                "method": method.upper(),
-                "url": url,
-                "params": params or {},
-                "data": data,
-                "referer": referer,
-                "timeoutMs": self.request_timeout_ms,
-                "traceId": f"F-{uuid.uuid4().hex[:16]}",
-            }
-            result = await page.evaluate(_FETCH_SCRIPT, payload)
+            actions: list[dict[str, Any]] = [
+                {"type": "bring_to_front"},
+                {"type": "goto", "url": search_url, "wait_until": "domcontentloaded"},
+                {"type": "sleep", "ms": 900},
+                {
+                    "type": "wait_for_function",
+                    "expression": (
+                        "() => Boolean(document.querySelector('.job-card-wrapper, .job-empty-box, "
+                        ".verify-slider, .nc-container'))"
+                    ),
+                    "timeout_ms": min(self.request_timeout_ms, 15000),
+                },
+            ]
+            # 若搜索框可交互且关键词非空且处于第 1 页，模拟轻微浏览滚动以保持真实页面上下文
+            if target_page == 1 and query_kw:
+                actions.extend(
+                    [
+                        {"type": "mouse_wheel", "dy": 420},
+                        {"type": "sleep", "ms": 400},
+                        {"type": "mouse_wheel", "dy": 380},
+                    ]
+                )
+            else:
+                actions.append({"type": "mouse_wheel", "dy": 480})
+
+            actions.extend(
+                [
+                    {"type": "evaluate", "expression": _RISK_DOM_EXPR},
+                    {"type": "evaluate", "expression": _EXTRACT_SEARCH_DOM_JS},
+                ]
+            )
+
+            res = await page.interact(
+                actions,
+                capture_url_patterns=["/wapi/zpgeek/search/joblist.json"],
+                timeout_ms=max(self.request_timeout_ms, 30000),
+            )
             self.browser.record_worker_request()
 
-            if not isinstance(result, dict):
-                raise BossApiError("浏览器 fetch 返回非对象响应")
+            results = res.get("results") or []
+            dom_risk_info = results[-2].get("result") if len(results) >= 2 else None
+            dom_search = results[-1].get("result") if len(results) >= 1 else None
+            final_url = str(res.get("url") or "")
 
-            # 检查响应是否命中平台风控码或安全验证 HTML 页
-            risk = detect_risk_response(result)
-            if risk is not None:
-                await self._trip_risk_lock(
-                    reason=risk["reason"],
-                    platform_code=risk["platform_code"],
-                    message=risk["message"],
-                    source_path=risk.get("source_path"),
-                )
+            captured = _pick_captured_json(res, "/wapi/zpgeek/search/joblist.json")
+            await self._validate_payload_and_risk(
+                captured,
+                dom_risk=_detect_dom_risk(dom_risk_info, final_url),
+            )
+            if captured is not None:
+                return captured
 
-            code = result.get("code")
-            if code in (9, "9"):
-                raise BossApiError(
-                    response_message(result) or "触发 BOSS 平台限流 (code 9)，请稍后再试",
-                    code=9,
-                    rate_limited=True,
-                )
+            # SSR 首屏直出未触发 XHR 时，自动读取页面渲染出的职位卡片 DOM
+            if isinstance(dom_search, dict) and isinstance(dom_search.get("items"), list):
+                return {
+                    "code": 0,
+                    "zpData": {
+                        "jobList": dom_search["items"],
+                        "hasMore": bool(dom_search.get("hasMore")),
+                        "totalCount": None,
+                        "_source": "dom",
+                    },
+                }
 
-            if not is_platform_success_code(code):
-                raise BossApiError(
-                    response_message(result) or f"BOSS 接口返回异常业务码: {code}",
-                    code=int(code)
-                    if isinstance(code, int) and not isinstance(code, bool)
-                    else None,
-                )
+            raise BossApiError("BOSS 搜索页未返回有效列表或 DOM 卡片，请确认登录态与页面加载正常")
 
-            return result
+        return await self.throttle.run(_execute, profile="default")
 
-        return await self.throttle.run(_execute, profile=throttle_profile)
-
-    # 调用只读职位搜索接口（POST + form-urlencoded，与真机网页行为一致）
-    async def search_jobs_page(self, form_data: dict[str, Any]) -> dict[str, Any]:
-        return await self.fetch_read_json(
-            "POST",
-            SEARCH_URL,
-            data=form_data,
-            referer=WEB_GEEK_JOB_URL,
-        )
-
-    # 调用只读职位详情接口（按 encryptJobId 查询完整 JD，使用详情慢节流）
-    async def fetch_job_detail(self, encrypt_job_id: str) -> dict[str, Any]:
-        return await self.fetch_read_json(
-            "GET",
-            DETAIL_URL,
-            params={"encryptJobId": encrypt_job_id},
-            referer=WEB_GEEK_JOB_URL,
-            throttle_profile="detail",
-        )
-
-    # 调用只读职位卡片接口（按 securityId 与可选 lid 查询 JD 卡片，使用详情慢节流）
+    # 在当前列表页查找并真实点击目标卡片（捕获页面自身 card.json 与右侧预览 DOM），用详情慢节流
     async def fetch_job_card(self, security_id: str, lid: str = "") -> dict[str, Any]:
-        return await self.fetch_read_json(
-            "GET",
-            JOB_CARD_URL,
-            params={"securityId": security_id, "lid": lid},
-            referer=WEB_GEEK_JOB_URL,
-            throttle_profile="detail",
-        )
+        raise_if_locked(self.data_dir)
 
-    # 调用只读用户信息接口（仅在需要简要账号诊断时可选使用）
-    async def fetch_user_info(self) -> dict[str, Any]:
-        return await self.fetch_read_json(
-            "GET",
-            USER_INFO_URL,
-            referer="https://www.zhipin.com/",
-        )
+        async def _execute() -> dict[str, Any]:
+            raise_if_locked(self.data_dir)
+            page = await self.browser.ensure_worker_page()
+
+            # 1. 在当前已打开列表页 DOM 中标记目标卡片，确认其存在后再由 Playwright 真实鼠标点击
+            probe_res = await page.interact(
+                [
+                    {"type": "bring_to_front"},
+                    {
+                        "type": "evaluate",
+                        "expression": _MARK_CARD_BY_ID_JS,
+                        "arg": {"securityId": security_id, "lid": lid},
+                    },
+                    {"type": "evaluate", "expression": _RISK_DOM_EXPR},
+                ],
+                timeout_ms=self.request_timeout_ms,
+            )
+            probe_results = probe_res.get("results") or []
+            mark_info = probe_results[1].get("result") if len(probe_results) >= 2 else {}
+            dom_risk_info = probe_results[2].get("result") if len(probe_results) >= 3 else None
+            dom_risk = _detect_dom_risk(dom_risk_info, str(probe_res.get("url") or ""))
+            if dom_risk is not None:
+                await self._trip_risk_lock(
+                    reason=dom_risk["reason"],
+                    platform_code=dom_risk["platform_code"],
+                    message=dom_risk["message"],
+                    source_path=dom_risk.get("source_path"),
+                )
+
+            if not isinstance(mark_info, dict) or not mark_info.get("found"):
+                raise BossApiError("当前列表页未找到目标职位卡片 DOM，将改用职位详情页导航读取")
+
+            # 2. 真实悬停并点击目标卡片，触发 BOSS 前端自己请求 card.json
+            click_res = await page.interact(
+                [
+                    {"type": "scroll", "selector": '[data-cdp-target-card="1"]', "dy": 0},
+                    {"type": "hover", "selector": '[data-cdp-target-card="1"]'},
+                    {"type": "sleep", "ms": 260},
+                    {"type": "click", "selector": '[data-cdp-target-card="1"]'},
+                    {"type": "sleep", "ms": 1100},
+                    {"type": "evaluate", "expression": _RISK_DOM_EXPR},
+                    {"type": "evaluate", "expression": _EXTRACT_CARD_PANE_DOM_JS},
+                ],
+                capture_url_patterns=["/wapi/zpgeek/job/card.json"],
+                timeout_ms=max(self.request_timeout_ms, 25000),
+            )
+            self.browser.record_worker_request()
+
+            c_results = click_res.get("results") or []
+            click_risk_info = c_results[-2].get("result") if len(c_results) >= 2 else None
+            pane_dom = c_results[-1].get("result") if len(c_results) >= 1 else None
+            captured = _pick_captured_json(click_res, "/wapi/zpgeek/job/card.json")
+
+            await self._validate_payload_and_risk(
+                captured,
+                dom_risk=_detect_dom_risk(click_risk_info, str(click_res.get("url") or "")),
+            )
+            if captured is not None:
+                return captured
+
+            if isinstance(pane_dom, dict) and pane_dom.get("postDescription"):
+                return {
+                    "code": 0,
+                    "zpData": {
+                        "jobCard": {
+                            **pane_dom,
+                            "securityId": security_id,
+                            "lid": lid,
+                        },
+                        "_source": "dom",
+                    },
+                }
+
+            raise BossApiError("点击职位卡片后未捕获到 card.json 且右侧预览面板正文为空")
+
+        return await self.throttle.run(_execute, profile="detail")
+
+    # 真实浏览器导航至职位详情页读取完整 JD DOM（同步监听页面自身 detail/card 响应），使用详情慢节流
+    async def fetch_job_detail(
+        self,
+        encrypt_job_id: str,
+        *,
+        security_id: str = "",
+        lid: str = "",
+    ) -> dict[str, Any]:
+        raise_if_locked(self.data_dir)
+        qs: dict[str, str] = {}
+        if security_id:
+            qs["securityId"] = security_id
+        if lid:
+            qs["lid"] = lid
+        detail_url = f"{BASE_URL}/job_detail/{encrypt_job_id}.html"
+        if qs:
+            detail_url = f"{detail_url}?{urlencode(qs)}"
+
+        async def _execute() -> dict[str, Any]:
+            raise_if_locked(self.data_dir)
+            page = await self.browser.ensure_worker_page()
+
+            res = await page.interact(
+                [
+                    {"type": "bring_to_front"},
+                    {"type": "goto", "url": detail_url, "wait_until": "domcontentloaded"},
+                    {"type": "sleep", "ms": 950},
+                    {
+                        "type": "wait_for_function",
+                        "expression": (
+                            "() => Boolean(document.querySelector('.job-sec-text, .verify-slider, "
+                            ".nc-container, .error-content'))"
+                        ),
+                        "timeout_ms": min(self.request_timeout_ms, 15000),
+                    },
+                    {"type": "mouse_wheel", "dy": 420},
+                    {"type": "sleep", "ms": 350},
+                    {"type": "evaluate", "expression": _RISK_DOM_EXPR},
+                    {"type": "evaluate", "expression": _EXTRACT_DETAIL_PAGE_DOM_JS},
+                ],
+                capture_url_patterns=[
+                    "/wapi/zpgeek/job/detail.json",
+                    "/wapi/zpgeek/job/card.json",
+                ],
+                timeout_ms=max(self.request_timeout_ms, 30000),
+            )
+            self.browser.record_worker_request()
+
+            results = res.get("results") or []
+            dom_risk_info = results[-2].get("result") if len(results) >= 2 else None
+            dom_detail = results[-1].get("result") if len(results) >= 1 else None
+            final_url = str(res.get("url") or "")
+
+            captured = _pick_captured_json(res, "/wapi/zpgeek/job/detail.json")
+            if captured is None:
+                captured = _pick_captured_json(res, "/wapi/zpgeek/job/card.json")
+
+            await self._validate_payload_and_risk(
+                captured,
+                dom_risk=_detect_dom_risk(dom_risk_info, final_url),
+            )
+            if captured is not None:
+                return captured
+
+            if isinstance(dom_detail, dict) and (
+                dom_detail.get("postDescription") or dom_detail.get("jobName")
+            ):
+                return {
+                    "code": 0,
+                    "zpData": {
+                        "jobInfo": {
+                            "encryptId": encrypt_job_id,
+                            "jobName": dom_detail.get("jobName", ""),
+                            "salaryDesc": dom_detail.get("salaryDesc", ""),
+                            "postDescription": dom_detail.get("postDescription", ""),
+                            "address": dom_detail.get("address", ""),
+                            "showSkills": dom_detail.get("skills") or [],
+                        },
+                        "bossInfo": {
+                            "name": dom_detail.get("bossName", ""),
+                            "title": dom_detail.get("bossTitle", ""),
+                            "activeTimeDesc": dom_detail.get("activeTimeDesc", ""),
+                        },
+                        "brandComInfo": {
+                            "brandName": dom_detail.get("brandName", ""),
+                        },
+                        "_source": "dom",
+                    },
+                }
+
+            raise BossApiError("职位详情页未解析到有效 JD 正文，请确认页面未下架或受限")
+
+        return await self.throttle.run(_execute, profile="detail")

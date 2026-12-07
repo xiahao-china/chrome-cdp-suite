@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import time
 from collections.abc import Callable
@@ -170,6 +171,7 @@ class TunnelEngine:
         self._ever_connected = False
         self._reconnect_count = 0
         self._connect_lock = asyncio.Lock()
+        self._automation_pages: list[Any] = []
 
         # 按命名空间隔离的池映射
         self._pools: dict[str, NamespacePool] = {}
@@ -189,6 +191,7 @@ class TunnelEngine:
                 kick_breaker_enabled=False,
                 nav_timeout_ms=self.cfg.nav_timeout_ms,
                 reset_url_on_recycle=self.cfg.gemini_url,
+                separate_window=self.cfg.dedicated_window_enabled,
             ),
             throttle=NamespaceThrottle(enabled=False, monotonic_fn=self._monotonic),
             log_buffer=self.log_buffer,
@@ -206,6 +209,7 @@ class TunnelEngine:
                 allowed_host_suffixes=(),
                 kick_breaker_enabled=False,
                 nav_timeout_ms=self.cfg.nav_timeout_ms,
+                separate_window=self.cfg.dedicated_window_enabled,
             ),
             throttle=NamespaceThrottle(
                 enabled=True,
@@ -238,6 +242,7 @@ class TunnelEngine:
                 max_unexpected_kicks=self.cfg.boss_max_unexpected_kicks,
                 kick_window_seconds=self.cfg.boss_kick_window_seconds,
                 nav_timeout_ms=self.cfg.nav_timeout_ms,
+                separate_window=self.cfg.dedicated_window_enabled,
             ),
             throttle=NamespaceThrottle(
                 enabled=True,
@@ -304,6 +309,7 @@ class TunnelEngine:
             for pool in self._pools.values():
                 pool.clear_state_only()
 
+        self._automation_pages.clear()
         self._browser = None
         self._connected = False
         pw, self._pw = self._pw, None
@@ -365,6 +371,60 @@ class TunnelEngine:
             raise RuntimeError("Chrome CDP 自动重连失败")
         return self._browser
 
+    # 为启用独立窗口监督的命名空间构造或复用同一自动化 Chrome 窗口内的标签页
+    def _make_page_factory(self, pool: NamespacePool):
+        if not pool.policy.separate_window or not self.cfg.dedicated_window_enabled:
+            return None
+
+        async def _factory(ctx: Any) -> Any:
+            self._automation_pages = [
+                p for p in self._automation_pages if not getattr(p, "is_closed", lambda: True)()
+            ]
+            page: Any = None
+            if self._automation_pages:
+                anchor = self._automation_pages[-1]
+                if hasattr(anchor, "bring_to_front"):
+                    with suppress(Exception):
+                        await anchor.bring_to_front()
+                page = await ctx.new_page()
+            elif self._browser is not None and hasattr(self._browser, "new_browser_cdp_session"):
+                cdp = None
+                try:
+                    before_ids = {id(p) for p in getattr(ctx, "pages", [])}
+                    cdp = await self._browser.new_browser_cdp_session()
+                    target_res = await cdp.send(
+                        "Target.createTarget", {"url": "about:blank", "newWindow": True}
+                    )
+                    if isinstance(target_res, dict) and target_res.get("targetId"):
+                        deadline = time.monotonic() + 2.5
+                        while time.monotonic() < deadline:
+                            for cand in getattr(ctx, "pages", []):
+                                if id(cand) not in before_ids:
+                                    page = cand
+                                    break
+                            if page is not None:
+                                break
+                            await asyncio.sleep(0.05)
+                except Exception as exc:
+                    logger.debug(
+                        "通过 Target.createTarget 新建独立监督窗口失败，回退 new_page: %s", exc
+                    )
+                finally:
+                    if cdp is not None:
+                        with suppress(Exception):
+                            await cdp.detach()
+
+            if page is None:
+                page = await ctx.new_page()
+
+            self._automation_pages.append(page)
+            if self.cfg.ui_bring_to_front and hasattr(page, "bring_to_front"):
+                with suppress(Exception):
+                    await page.bring_to_front()
+            return page
+
+        return _factory
+
     # 获取当前默认 BrowserContext
     async def get_default_context(self) -> Any:
         browser = await self.ensure_connected()
@@ -397,6 +457,7 @@ class TunnelEngine:
                 timeout_ms=timeout_ms,
                 force_refresh=force_refresh,
                 count_request=False,
+                page_factory=self._make_page_factory(pool),
             )
             info = entry.summary(self._monotonic())
             info["created"] = created
@@ -455,6 +516,7 @@ class TunnelEngine:
                 url=url,
                 force_refresh=True,
                 count_request=False,
+                page_factory=self._make_page_factory(pool),
             )
             info = entry.summary(self._monotonic())
             info["ok"] = True
@@ -486,6 +548,7 @@ class TunnelEngine:
                 session_key=session_key,
                 url=url,
                 count_request=True,
+                page_factory=self._make_page_factory(pool),
             )
             if not skip_pace:
                 await pool.throttle.wait_before_request(is_sensitive=is_sensitive)
@@ -646,7 +709,7 @@ class TunnelEngine:
                 "cookies": items,
             }
 
-    # ── 通用原语 7：高层页面交互（供 Gemini 等执行定位/填写/上传/双保险下载） ──
+    # ── 通用原语 7：高层页面交互（供 Gemini / BOSS / 淘宝执行真实 UI 操作与响应捕获） ──
     async def interact_on_page(
         self,
         *,
@@ -656,6 +719,10 @@ class TunnelEngine:
         actions: list[dict[str, Any]],
         allowed_download_root: Path,
         timeout_ms: int = 30000,
+        capture_url_patterns: list[str] | None = None,
+        bring_to_front: bool = False,
+        is_sensitive: bool = False,
+        skip_pace: bool = False,
     ) -> dict[str, Any]:
         pool = self.get_namespace(namespace)
         started = time.time()
@@ -667,137 +734,223 @@ class TunnelEngine:
                 url=url,
                 timeout_ms=timeout_ms,
                 count_request=True,
+                page_factory=self._make_page_factory(pool),
             )
+            if not skip_pace:
+                await pool.throttle.wait_before_request(is_sensitive=is_sensitive)
+
             page = entry.page
+            want_front = bring_to_front or (
+                pool.policy.separate_window and self.cfg.ui_bring_to_front
+            )
+            if want_front and hasattr(page, "bring_to_front"):
+                with suppress(Exception):
+                    await page.bring_to_front()
+
             results: list[dict[str, Any]] = []
+            captured_responses: list[dict[str, Any]] = []
+            pending_capture_tasks: list[asyncio.Task[Any]] = []
+            patterns = [p for p in (capture_url_patterns or []) if p]
 
-            for idx, action in enumerate(actions):
-                kind = str(action.get("type") or "").strip().lower()
-                selector = action.get("selector")
-                locator_chain = action.get("locator_chain")
-                act_timeout = int(action.get("timeout_ms") or timeout_ms)
+            def _on_response(resp: Any) -> None:
+                if len(captured_responses) >= 20:
+                    return
+                resp_url = str(getattr(resp, "url", "") or "")
+                if not any(pat in resp_url for pat in patterns):
+                    return
 
-                if kind == "goto":
-                    target_url = str(action.get("url") or "")
-                    if not target_url:
-                        raise ValueError(f"第 {idx} 步 goto 缺少 url")
-                    wait_until = str(action.get("wait_until") or "domcontentloaded")
-                    await page.goto(target_url, wait_until=wait_until, timeout=act_timeout)
-                    results.append({"step": idx, "type": kind, "url": str(page.url or "")})
-                elif kind == "wait_for_selector":
-                    state = action.get("state")
-                    if locator_chain or action.get("has_text") is not None or (
-                        action.get("nth") is not None
-                    ):
+                async def _collect() -> None:
+                    with suppress(Exception):
+                        status = int(getattr(resp, "status", 0) or 0)
+                        item: dict[str, Any] = {"url": resp_url, "status": status}
+                        body_text = await resp.text()
+                        if body_text and len(body_text) <= 524_288:
+                            try:
+                                item["json"] = json.loads(body_text)
+                            except Exception:
+                                item["text"] = body_text[:4000]
+                        elif body_text:
+                            item["text"] = body_text[:4000]
+                        if len(captured_responses) < 20:
+                            captured_responses.append(item)
+
+                pending_capture_tasks.append(asyncio.create_task(_collect()))
+
+            listener_attached = False
+            if patterns and hasattr(page, "on") and hasattr(page, "remove_listener"):
+                page.on("response", _on_response)
+                listener_attached = True
+
+            try:
+                for idx, action in enumerate(actions):
+                    kind = str(action.get("type") or "").strip().lower()
+                    selector = action.get("selector")
+                    locator_chain = action.get("locator_chain")
+                    act_timeout = int(action.get("timeout_ms") or timeout_ms)
+
+                    if kind == "goto":
+                        target_url = str(action.get("url") or "")
+                        if not target_url:
+                            raise ValueError(f"第 {idx} 步 goto 缺少 url")
+                        wait_until = str(action.get("wait_until") or "domcontentloaded")
+                        await page.goto(target_url, wait_until=wait_until, timeout=act_timeout)
+                        results.append({"step": idx, "type": kind, "url": str(page.url or "")})
+                    elif kind == "bring_to_front":
+                        if hasattr(page, "bring_to_front"):
+                            await page.bring_to_front()
+                        results.append({"step": idx, "type": kind})
+                    elif kind == "sleep":
+                        ms = max(0, min(30000, int(action.get("ms") or 300)))
+                        await asyncio.sleep(ms / 1000.0)
+                        results.append({"step": idx, "type": kind, "ms": ms})
+                    elif kind == "wait_for_selector":
+                        state = action.get("state")
+                        if locator_chain or action.get("has_text") is not None or (
+                            action.get("nth") is not None
+                        ):
+                            loc = self._resolve_action_locator(page, action, default_first=True)
+                            wait_kwargs: dict[str, Any] = {"timeout": act_timeout}
+                            if state:
+                                wait_kwargs["state"] = state
+                            await loc.wait_for(**wait_kwargs)
+                            results.append({"step": idx, "type": kind, "selector": selector})
+                        else:
+                            if not selector:
+                                raise ValueError(f"第 {idx} 步 wait_for_selector 缺少 selector")
+                            wait_kwargs = {"timeout": act_timeout}
+                            if state:
+                                wait_kwargs["state"] = state
+                            await page.wait_for_selector(selector, **wait_kwargs)
+                            results.append({"step": idx, "type": kind, "selector": selector})
+                    elif kind == "wait_for_function":
+                        expr = str(action.get("expression") or "")
+                        if not expr:
+                            raise ValueError(f"第 {idx} 步 wait_for_function 缺少 expression")
+                        arg = action.get("arg")
+                        handle = await page.wait_for_function(expr, arg=arg, timeout=act_timeout)
+                        val: Any = True
+                        if hasattr(handle, "json_value"):
+                            with suppress(Exception):
+                                val = await handle.json_value()
+                        results.append({"step": idx, "type": kind, "value": val})
+                    elif kind == "count":
+                        loc = self._resolve_action_locator(page, action, default_first=False)
+                        cnt = await loc.count()
+                        results.append({"step": idx, "type": kind, "count": int(cnt)})
+                    elif kind == "hover":
                         loc = self._resolve_action_locator(page, action, default_first=True)
-                        wait_kwargs: dict[str, Any] = {"timeout": act_timeout}
-                        if state:
-                            wait_kwargs["state"] = state
-                        await loc.wait_for(**wait_kwargs)
+                        await loc.hover(timeout=act_timeout)
                         results.append({"step": idx, "type": kind, "selector": selector})
-                    else:
-                        if not selector:
-                            raise ValueError(f"第 {idx} 步 wait_for_selector 缺少 selector")
-                        wait_kwargs = {"timeout": act_timeout}
-                        if state:
-                            wait_kwargs["state"] = state
-                        await page.wait_for_selector(selector, **wait_kwargs)
-                        results.append({"step": idx, "type": kind, "selector": selector})
-                elif kind == "wait_for_function":
-                    expr = str(action.get("expression") or "")
-                    if not expr:
-                        raise ValueError(f"第 {idx} 步 wait_for_function 缺少 expression")
-                    arg = action.get("arg")
-                    handle = await page.wait_for_function(expr, arg=arg, timeout=act_timeout)
-                    val: Any = True
-                    if hasattr(handle, "json_value"):
-                        with suppress(Exception):
-                            val = await handle.json_value()
-                    results.append({"step": idx, "type": kind, "value": val})
-                elif kind == "count":
-                    loc = self._resolve_action_locator(page, action, default_first=False)
-                    cnt = await loc.count()
-                    results.append({"step": idx, "type": kind, "count": int(cnt)})
-                elif kind == "click":
-                    loc = self._resolve_action_locator(page, action, default_first=True)
-                    await loc.click(timeout=act_timeout)
-                    results.append({"step": idx, "type": kind, "selector": selector})
-                elif kind == "fill":
-                    text = str(action.get("text") or "")
-                    loc = self._resolve_action_locator(page, action, default_first=True)
-                    await loc.fill(text, timeout=act_timeout)
-                    results.append({"step": idx, "type": kind, "selector": selector})
-                elif kind == "press":
-                    key = str(action.get("key") or "Enter")
-                    if selector or locator_chain:
+                    elif kind in ("scroll", "mouse_wheel"):
+                        if selector or locator_chain:
+                            loc = self._resolve_action_locator(page, action, default_first=True)
+                            if hasattr(loc, "scroll_into_view_if_needed"):
+                                await loc.scroll_into_view_if_needed(timeout=act_timeout)
+                        dx = int(action.get("dx") or 0)
+                        dy = int(action.get("dy") if action.get("dy") is not None else 600)
+                        if (dx or dy) and hasattr(page, "mouse"):
+                            await page.mouse.wheel(dx, dy)
+                        results.append({"step": idx, "type": kind, "dx": dx, "dy": dy})
+                    elif kind == "click":
                         loc = self._resolve_action_locator(page, action, default_first=True)
-                        await loc.press(key, timeout=act_timeout)
-                    else:
-                        await page.keyboard.press(key)
-                    results.append({"step": idx, "type": kind, "selector": selector, "key": key})
-                elif kind == "upload_files":
-                    raw_files = action.get("files") or []
-                    if not raw_files:
-                        raise ValueError(f"第 {idx} 步 upload_files 缺少 files 列表")
-                    resolved_files: list[str] = []
-                    for fpath in raw_files:
-                        p = Path(str(fpath)).resolve()
-                        if not p.is_file():
-                            raise FileNotFoundError(f"上传文件不存在: {p}")
-                        resolved_files.append(str(p))
-                    loc = self._resolve_action_locator(page, action, default_first=True)
-                    await loc.set_input_files(resolved_files)
-                    results.append(
-                        {
-                            "step": idx,
-                            "type": kind,
-                            "selector": selector,
-                            "uploaded_count": len(resolved_files),
-                        }
-                    )
-                elif kind == "download_click":
-                    save_rel = str(action.get("save_as") or "").strip()
-                    if not save_rel:
-                        save_rel = f"dl_{int(time.time() * 1000)}_{uuid4().hex[:6]}.bin"
-                    target_path = self._resolve_safe_download_path(
-                        save_rel,
-                        allowed_download_root,
-                    )
-                    target_loc = self._resolve_action_locator(page, action, default_first=True)
-                    async with ScopedCdpDownloadSession(page) as dl_session:
-                        dl_session.begin_file()
-                        async with page.expect_download(timeout=act_timeout) as dl_info:
-                            await target_loc.click(timeout=act_timeout)
-                        dl = await dl_info.value
-                        size = await save_download_resiliently(
-                            dl,
-                            target_path,
-                            session=dl_session,
-                            timeout=max(5.0, act_timeout / 1000.0),
+                        click_kwargs: dict[str, Any] = {"timeout": act_timeout}
+                        if action.get("force"):
+                            click_kwargs["force"] = True
+                        await loc.click(**click_kwargs)
+                        results.append({"step": idx, "type": kind, "selector": selector})
+                    elif kind == "fill":
+                        text = str(action.get("text") or "")
+                        loc = self._resolve_action_locator(page, action, default_first=True)
+                        delay_ms = action.get("delay_ms")
+                        if delay_ms and hasattr(loc, "press_sequentially"):
+                            await loc.fill("", timeout=act_timeout)
+                            await loc.press_sequentially(
+                                text, delay=int(delay_ms), timeout=act_timeout
+                            )
+                        else:
+                            await loc.fill(text, timeout=act_timeout)
+                        results.append({"step": idx, "type": kind, "selector": selector})
+                    elif kind == "press":
+                        key = str(action.get("key") or "Enter")
+                        if selector or locator_chain:
+                            loc = self._resolve_action_locator(page, action, default_first=True)
+                            await loc.press(key, timeout=act_timeout)
+                        else:
+                            await page.keyboard.press(key)
+                        results.append(
+                            {"step": idx, "type": kind, "selector": selector, "key": key}
                         )
-                    results.append(
-                        {
-                            "step": idx,
-                            "type": kind,
-                            "selector": selector,
-                            "saved_path": str(target_path),
-                            "suggested_filename": str(getattr(dl, "suggested_filename", "") or ""),
-                            "size_bytes": size,
-                        }
-                    )
-                elif kind == "evaluate":
-                    expr = str(action.get("expression") or "")
-                    if not expr:
-                        raise ValueError(f"第 {idx} 步 evaluate 缺少 expression")
-                    arg = action.get("arg")
-                    val = await (
-                        page.evaluate(expr, arg) if arg is not None else page.evaluate(expr)
-                    )
-                    results.append({"step": idx, "type": kind, "result": val})
-                else:
-                    raise ValueError(f"不支持的交互动作类型: {kind!r}")
+                    elif kind == "upload_files":
+                        raw_files = action.get("files") or []
+                        if not raw_files:
+                            raise ValueError(f"第 {idx} 步 upload_files 缺少 files 列表")
+                        resolved_files: list[str] = []
+                        for fpath in raw_files:
+                            p = Path(str(fpath)).resolve()
+                            if not p.is_file():
+                                raise FileNotFoundError(f"上传文件不存在: {p}")
+                            resolved_files.append(str(p))
+                        loc = self._resolve_action_locator(page, action, default_first=True)
+                        await loc.set_input_files(resolved_files)
+                        results.append(
+                            {
+                                "step": idx,
+                                "type": kind,
+                                "selector": selector,
+                                "uploaded_count": len(resolved_files),
+                            }
+                        )
+                    elif kind == "download_click":
+                        save_rel = str(action.get("save_as") or "").strip()
+                        if not save_rel:
+                            save_rel = f"dl_{int(time.time() * 1000)}_{uuid4().hex[:6]}.bin"
+                        target_path = self._resolve_safe_download_path(
+                            save_rel,
+                            allowed_download_root,
+                        )
+                        target_loc = self._resolve_action_locator(page, action, default_first=True)
+                        async with ScopedCdpDownloadSession(page) as dl_session:
+                            dl_session.begin_file()
+                            async with page.expect_download(timeout=act_timeout) as dl_info:
+                                await target_loc.click(timeout=act_timeout)
+                            dl = await dl_info.value
+                            size = await save_download_resiliently(
+                                dl,
+                                target_path,
+                                session=dl_session,
+                                timeout=max(5.0, act_timeout / 1000.0),
+                            )
+                        results.append(
+                            {
+                                "step": idx,
+                                "type": kind,
+                                "selector": selector,
+                                "saved_path": str(target_path),
+                                "suggested_filename": str(
+                                    getattr(dl, "suggested_filename", "") or ""
+                                ),
+                                "size_bytes": size,
+                            }
+                        )
+                    elif kind == "evaluate":
+                        expr = str(action.get("expression") or "")
+                        if not expr:
+                            raise ValueError(f"第 {idx} 步 evaluate 缺少 expression")
+                        arg = action.get("arg")
+                        val = await (
+                            page.evaluate(expr, arg) if arg is not None else page.evaluate(expr)
+                        )
+                        results.append({"step": idx, "type": kind, "result": val})
+                    else:
+                        raise ValueError(f"不支持的交互动作类型: {kind!r}")
+            finally:
+                if pending_capture_tasks:
+                    await asyncio.gather(*pending_capture_tasks, return_exceptions=True)
+                if listener_attached:
+                    with suppress(Exception):
+                        page.remove_listener("response", _on_response)
 
-            return {
+            resp_payload: dict[str, Any] = {
                 "ok": True,
                 "namespace": pool.policy.name,
                 "session_key": session_key,
@@ -806,6 +959,9 @@ class TunnelEngine:
                 "results": results,
                 "elapsed_ms": int((time.time() - started) * 1000),
             }
+            if patterns:
+                resp_payload["captured_responses"] = captured_responses
+            return resp_payload
 
     # 按 locator_chain 或单层 selector/has_text/nth 构造 Patchright/Playwright Locator
     @staticmethod

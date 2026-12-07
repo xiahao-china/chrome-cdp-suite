@@ -73,6 +73,7 @@ class NamespacePolicy:
     kick_window_seconds: float = 180.0
     nav_timeout_ms: int = 30000
     reset_url_on_recycle: str | None = None
+    separate_window: bool = False
 
 
 # 单个自建标签页运行元数据
@@ -275,6 +276,7 @@ class NamespacePool:
         force_refresh: bool = False,
         count_request: bool = True,
         ignore_goto_error: bool = False,
+        page_factory: Callable[[Any], Any] | None = None,
     ) -> tuple[TabEntry, bool]:
         if self.policy.kick_breaker_enabled and self.kick_breaker_tripped:
             self._raise_kick_breaker()
@@ -312,7 +314,10 @@ class NamespacePool:
         page = await self._pop_idle_page(target_url, ctx)
         if page is None:
             await self._evict_lru_if_needed(ctx)
-            page = await ctx.new_page()
+            if page_factory is not None:
+                page = await page_factory(ctx)
+            else:
+                page = await ctx.new_page()
             if target_url and target_url != "about:blank":
                 try:
                     await page.goto(target_url, wait_until=wait_until, timeout=nav_timeout)

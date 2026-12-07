@@ -342,7 +342,7 @@ class TunnelClient:
             payload["names"] = names
         return await self._request("POST", "/api/v1/page/cookies", json_body=payload)
 
-    # 执行批量高层页面交互（供 Gemini 上传附件、双保险下载等）
+    # 执行批量高层页面交互（供 Gemini / BOSS / 淘宝执行真实 UI 操作与响应捕获）
     async def interact(
         self,
         *,
@@ -352,15 +352,24 @@ class TunnelClient:
         url: str | None = None,
         timeout_ms: int = 30000,
         http_timeout: float | None = None,
+        capture_url_patterns: list[str] | None = None,
+        bring_to_front: bool = False,
+        is_sensitive: bool = False,
+        skip_pace: bool = False,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "namespace": namespace,
             "session_key": session_key,
             "actions": actions,
             "timeout_ms": timeout_ms,
+            "bring_to_front": bring_to_front,
+            "is_sensitive": is_sensitive,
+            "skip_pace": skip_pace,
         }
         if url is not None:
             payload["url"] = url
+        if capture_url_patterns:
+            payload["capture_url_patterns"] = list(capture_url_patterns)
         return await self._request(
             "POST",
             "/api/v1/page/interact",

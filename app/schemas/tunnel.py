@@ -82,13 +82,18 @@ class LocatorChainStep(BaseModel):
     nth: int | None = None
 
 
-# 单步页面高层交互指令（供 Gemini 等执行定位/填写/上传/双保险下载）
+# 单步页面高层交互指令（供 Gemini / BOSS / 淘宝执行真实浏览器定位/点击/滚动/输入/上传/下载）
 class InteractAction(BaseModel):
     type: Literal[
         "goto",
         "wait_for_selector",
         "wait_for_function",
         "click",
+        "hover",
+        "scroll",
+        "mouse_wheel",
+        "sleep",
+        "bring_to_front",
         "fill",
         "press",
         "upload_files",
@@ -109,6 +114,11 @@ class InteractAction(BaseModel):
     save_as: str | None = None
     expression: str | None = None
     arg: Any = None
+    dx: int | None = None
+    dy: int | None = None
+    ms: int | None = Field(default=None, ge=0, le=30000)
+    delay_ms: int | None = Field(default=None, ge=0, le=500)
+    force: bool | None = None
     timeout_ms: int | None = Field(default=None, ge=500, le=180000)
 
 
@@ -117,8 +127,12 @@ class PageInteractRequest(BaseModel):
     namespace: str = Field(default="gemini", min_length=1, max_length=64)
     session_key: str = Field(default="default", min_length=1, max_length=256)
     url: str | None = None
-    actions: list[InteractAction] = Field(min_length=1, max_length=50)
+    actions: list[InteractAction] = Field(min_length=1, max_length=120)
     timeout_ms: int = Field(default=30000, ge=1000, le=180000)
+    capture_url_patterns: list[str] | None = Field(default=None, max_length=12)
+    bring_to_front: bool = False
+    is_sensitive: bool = False
+    skip_pace: bool = False
 
 
 # 复位指定命名空间防踢循环熔断器的请求体

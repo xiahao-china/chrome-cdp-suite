@@ -67,6 +67,36 @@ class _BossWorkerPage:
             _raise_if_kick_breaker(exc)
             raise
 
+    async def interact(
+        self,
+        actions: list[dict[str, Any]],
+        *,
+        capture_url_patterns: list[str] | None = None,
+        timeout_ms: int | None = None,
+        bring_to_front: bool = True,
+        skip_pace: bool = True,
+    ) -> dict[str, Any]:
+        try:
+            res = await self._manager.client.interact(
+                namespace=self._manager.NAMESPACE,
+                session_key=self._manager.SESSION_KEY,
+                url=self._manager.boss_home_url,
+                actions=actions,
+                timeout_ms=timeout_ms or max(self._eval_timeout_ms, 30000),
+                capture_url_patterns=capture_url_patterns,
+                bring_to_front=bring_to_front,
+                skip_pace=skip_pace,
+            )
+            page_url = res.get("url")
+            if page_url:
+                self.url = str(page_url)
+                self._manager._worker_url = str(page_url)
+            self._manager._breaker_tripped = False
+            return res
+        except TunnelClientError as exc:
+            _raise_if_kick_breaker(exc)
+            raise
+
 
 # 面向 BOSS 直聘业务模块的共享隧道浏览器管理器
 class BossTunnelBrowserManager:

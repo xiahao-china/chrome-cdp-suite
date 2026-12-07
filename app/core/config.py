@@ -71,6 +71,14 @@ class Settings(BaseSettings):
         le=120000,
         validation_alias=AliasChoices("CDP_TUNNEL_NAV_TIMEOUT_MS", "NAV_TIMEOUT_MS"),
     )
+    dedicated_window_enabled: bool = Field(
+        default=True,
+        validation_alias=AliasChoices("CDP_TUNNEL_DEDICATED_WINDOW", "DEDICATED_WINDOW"),
+    )
+    ui_bring_to_front: bool = Field(
+        default=True,
+        validation_alias=AliasChoices("CDP_TUNNEL_UI_BRING_TO_FRONT", "UI_BRING_TO_FRONT"),
+    )
 
     # ── 淘宝命名空间（taobao）限速与换血配置 ──
     taobao_pace_min: float = Field(default=3.0, ge=0.0)

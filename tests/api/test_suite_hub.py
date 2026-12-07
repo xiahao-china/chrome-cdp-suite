@@ -64,6 +64,25 @@ async def test_suite_hub_lifespan_routes_and_21_mcp_tools(
                     ]
                 },
             )
+        if request.url.path == "/api/v1/page/interact":
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "url": "https://www.zhipin.com/web/geek/jobs",
+                    "results": [{"step": 0, "type": "bring_to_front"}],
+                    "captured_responses": [
+                        {
+                            "url": "https://www.zhipin.com/wapi/zpgeek/search/joblist.json",
+                            "status": 200,
+                            "json": {
+                                "code": 0,
+                                "zpData": {"jobList": [], "totalCount": 0, "hasMore": False},
+                            },
+                        }
+                    ],
+                },
+            )
         if request.url.path == "/api/v1/page/eval":
             return httpx.Response(
                 200,

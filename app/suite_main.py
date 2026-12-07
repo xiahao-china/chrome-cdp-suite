@@ -25,7 +25,7 @@ from app.modules.gemini.session_service import SessionService
 from app.modules.gemini.task_queue import TaskQueue
 from app.modules.gemini.task_runner import TaskRunner
 from app.modules.gemini.task_service import TaskService
-from app.modules.taobao.cli_service import TaobaoCliService
+from app.modules.taobao.dom_service import TaobaoDomService
 from app.modules.taobao.media_service import TaobaoMediaService
 from app.modules.taobao.router import router as taobao_router
 from app.schemas.tunnel import ProbeOriginRequest, ResetBreakerRequest
@@ -36,7 +36,7 @@ def create_suite_app(
     *,
     enable_services: bool = True,
     tunnel_client_override: TunnelClient | None = None,
-    taobao_cli_service_override: TaobaoCliService | None = None,
+    taobao_cli_service_override: Any | None = None,
 ) -> FastAPI:
     mcp_services = SuiteMcpServices()
     mcp_server = build_suite_mcp(mcp_services)
@@ -118,9 +118,8 @@ def create_suite_app(
                 )
                 app.state.boss_service = boss_service
 
-                # 3. 初始化淘宝 CLI 与买家晒图服务（自动关联 19000/compat/taobao）
-                taobao_service = taobao_cli_service_override or TaobaoCliService(
-                    tunnel_url=settings.tunnel_base_url,
+                # 3. 初始化淘宝纯 Playwright DOM 服务与买家晒图服务
+                taobao_service = taobao_cli_service_override or TaobaoDomService(
                     tunnel_client=tunnel_client,
                     runtime_dir=settings.data_path / "taobao_runtime",
                 )
