@@ -408,32 +408,25 @@ class TaobaoDomService:
 
         actions: list[dict[str, Any]] = [
             {"type": "bring_to_front"},
-            {"type": "goto", "url": "https://www.taobao.com/", "wait_until": "domcontentloaded"},
-            {"type": "sleep", "ms": 700},
-            {"type": "wait_for_selector", "selector": "#q, input[name='q']", "timeout_ms": 15000},
-            {"type": "fill", "selector": "#q, input[name='q']", "text": kw, "delay_ms": 35},
-            {"type": "sleep", "ms": 250},
-            {"type": "press", "selector": "#q, input[name='q']", "key": "Enter"},
-            {"type": "sleep", "ms": 300},
             {
-                "type": "evaluate",
-                "expression": (
-                    "() => { if (/s\\.taobao\\.com/i.test(location.hostname)) return true; "
-                    "const btn = document.querySelector("
-                    "'button.btn-search, button[type=\"submit\"], [class*=\"search-button\"]'); "
-                    "if (btn) { btn.click(); return true; } return false; }"
-                ),
+                "type": "goto",
+                "url": "https://s.taobao.com/search",
+                "wait_until": "domcontentloaded",
             },
+            {"type": "sleep", "ms": 800},
             {
-                "type": "wait_for_function",
-                "expression": (
-                    "() => /s\\.taobao\\.com/i.test(location.hostname) || "
-                    "/login\\.|sec\\.taobao\\.com|punish/i.test(location.href) || "
-                    "Boolean(document.querySelector('#nc_1_n1z, .baxia-dialog'))"
-                ),
-                "timeout_ms": 18000,
+                "type": "wait_for_selector",
+                "selector": "#q:visible, input[name='q']:visible",
+                "timeout_ms": 15000,
             },
-            {"type": "sleep", "ms": 1200},
+            {"type": "fill", "selector": "#q:visible, input[name='q']:visible", "text": kw},
+            {"type": "sleep", "ms": 200},
+            {
+                "type": "press",
+                "selector": "#q:visible, input[name='q']:visible",
+                "key": "Enter",
+            },
+            {"type": "sleep", "ms": 1400},
             {
                 "type": "wait_for_function",
                 "expression": (
@@ -442,7 +435,7 @@ class TaobaoDomService:
                     "/login\\.|sec\\.taobao\\.com|punish/i.test(location.href) || "
                     "Boolean(document.querySelector('#nc_1_n1z, .baxia-dialog'))"
                 ),
-                "timeout_ms": 15000,
+                "timeout_ms": 18000,
             },
         ]
 
