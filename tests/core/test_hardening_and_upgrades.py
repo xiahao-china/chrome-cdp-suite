@@ -1,13 +1,11 @@
 # 覆盖问题 1、2、4 的离线单元测试：
-# - #1 Windows 子进程无窗标志（无互斥 DETACHED_PROCESS + STARTUPINFO SW_HIDE + cli_service）
+# - #1 Windows 子进程无窗标志（无互斥 DETACHED_PROCESS + STARTUPINFO SW_HIDE）
 # - #2 退出清理自建页签与用户原页签隔离 + --stop 主动清理顺序
 # - #4 19000 底座影子副本哈希复用、原子替换、runtime_dir 回溯与角色识别隔离
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
-import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -22,7 +20,6 @@ from app.core.instance_marker import (
     _matches_role,
 )
 from app.engine.tunnel_engine import TunnelEngine
-from app.modules.taobao.cli_service import TaobaoCliService
 
 
 # 验证 Windows 后台拉起子进程传了 CREATE_NO_WINDOW + SW_HIDE 且不包含互斥 DETACHED_PROCESS
@@ -63,52 +60,6 @@ def test_windows_background_flags_no_detached_conflict(
     assert flags & 0x00000200  # CREATE_NEW_PROCESS_GROUP
     assert not (flags & 0x00000008)  # 严禁同时传入 DETACHED_PROCESS
     assert captured[0]["startupinfo"].wShowWindow == 0
-
-
-# 验证淘宝 CLI 子进程在 Windows 下同样携带 CREATE_NO_WINDOW 与隐藏窗口设置
-async def test_taobao_cli_windows_no_window_flags(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    cli_dir = tmp_path / "taobao_cli"
-    (cli_dir / "bin").mkdir(parents=True)
-    (cli_dir / "bin" / "taobao.js").write_text("// stub", encoding="utf-8")
-
-    captured: dict = {}
-
-    class _FakeProc:
-        returncode = 0
-
-        async def communicate(self):
-            return b'{"ok": true}', b""
-
-    async def _fake_exec(*cmd, **kwargs):
-        captured["cmd"] = cmd
-        captured["kwargs"] = kwargs
-        return _FakeProc()
-
-    monkeypatch.setattr("app.modules.taobao.cli_service.os.name", "nt")
-    monkeypatch.setattr("app.modules.taobao.cli_service.shutil.which", lambda _x: "node.exe")
-    monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
-    monkeypatch.setattr(subprocess, "STARTF_USESHOWWINDOW", 0x00000001, raising=False)
-    monkeypatch.setattr(subprocess, "SW_HIDE", 0, raising=False)
-    monkeypatch.setattr(
-        subprocess,
-        "STARTUPINFO",
-        lambda: SimpleNamespace(dwFlags=0, wShowWindow=1),
-        raising=False,
-    )
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
-
-    svc = TaobaoCliService(
-        cli_dir=cli_dir,
-        runtime_dir=tmp_path / "runtime",
-        node_bin="node.exe",
-    )
-    res = await svc.run_cli("health")
-    assert res["ok"] is True
-    assert captured["kwargs"]["creationflags"] & 0x08000000
-    assert captured["kwargs"]["startupinfo"].wShowWindow == 0
-    assert captured["kwargs"]["stdin"] == asyncio.subprocess.DEVNULL
 
 
 # 验证 TunnelEngine.close_owned_tabs 仅关闭自建页签、绝不关闭用户原标签页且幂等

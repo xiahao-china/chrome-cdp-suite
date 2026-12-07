@@ -13,14 +13,14 @@ def register_taobao_tools(server: MCPServer, svc: SuiteMcpServices) -> None:
     @server.tool()
     async def taobao_health() -> dict[str, Any]:
         """查看淘宝 DOM 服务与共享 CDP 隧道就绪状态。"""
-        return await require_svc(svc.taobao, "taobao_cli_service").health()
+        return await require_svc(svc.taobao, "taobao_service").health()
 
     @server.tool()
     async def taobao_search(
         keyword: str, limit: int = 20, page: int = 1, sort: str = "default"
     ) -> dict[str, Any]:
         """在独立监督 Chrome 窗口内真实输入关键词搜索淘宝商品。"""
-        tb = require_svc(svc.taobao, "taobao_cli_service")
+        tb = require_svc(svc.taobao, "taobao_service")
         return await call_http_tool(
             tb.search(keyword=keyword, limit=limit, page=page, sort=sort)
         )
@@ -28,7 +28,7 @@ def register_taobao_tools(server: MCPServer, svc: SuiteMcpServices) -> None:
     @server.tool()
     async def taobao_specs(item_id: str) -> dict[str, Any]:
         """查看淘宝商品 SKU 规格分组与选项。"""
-        tb = require_svc(svc.taobao, "taobao_cli_service")
+        tb = require_svc(svc.taobao, "taobao_service")
         return await call_http_tool(tb.specs(item_id))
 
     @server.tool()
@@ -40,7 +40,7 @@ def register_taobao_tools(server: MCPServer, svc: SuiteMcpServices) -> None:
         reviews: bool = False,
     ) -> dict[str, Any]:
         """在商品页点选指定规格并读取真实价格、库存、店铺 DSR 与可选评价。"""
-        tb = require_svc(svc.taobao, "taobao_cli_service")
+        tb = require_svc(svc.taobao, "taobao_service")
         return await call_http_tool(
             tb.detail(
                 item_id=item_id,
@@ -56,7 +56,7 @@ def register_taobao_tools(server: MCPServer, svc: SuiteMcpServices) -> None:
         shop_ref: str, keyword: str, page: int = 1, pages: int = 1
     ) -> dict[str, Any]:
         """在指定淘宝店铺内搜索商品。"""
-        tb = require_svc(svc.taobao, "taobao_cli_service")
+        tb = require_svc(svc.taobao, "taobao_service")
         return await call_http_tool(
             tb.shop_search(shop_ref=shop_ref, keyword=keyword, page=page, pages=pages)
         )
@@ -64,13 +64,13 @@ def register_taobao_tools(server: MCPServer, svc: SuiteMcpServices) -> None:
     @server.tool()
     async def taobao_orders(page: int = 1, pages: int = 1, tab: str = "all") -> dict[str, Any]:
         """查询已买到的宝贝订单记录（Chrome 已登录淘宝态）。"""
-        tb = require_svc(svc.taobao, "taobao_cli_service")
+        tb = require_svc(svc.taobao, "taobao_service")
         return await call_http_tool(tb.orders(page=page, pages=pages, tab=tab))
 
     @server.tool()
     async def taobao_cart_list() -> dict[str, Any]:
         """查看当前淘宝购物车内容（只读）。"""
-        tb = require_svc(svc.taobao, "taobao_cli_service")
+        tb = require_svc(svc.taobao, "taobao_service")
         return await call_http_tool(tb.cart_list())
 
     @server.tool()
@@ -78,7 +78,7 @@ def register_taobao_tools(server: MCPServer, svc: SuiteMcpServices) -> None:
         item_id: str, sku_id: str | None = None, quantity: int = 1
     ) -> dict[str, Any]:
         """打开商品页点选规格并点击「加入购物车」。"""
-        tb = require_svc(svc.taobao, "taobao_cli_service")
+        tb = require_svc(svc.taobao, "taobao_service")
         return await call_http_tool(
             tb.cart_add(item_id=item_id, sku_id=sku_id, quantity=quantity)
         )
@@ -86,7 +86,7 @@ def register_taobao_tools(server: MCPServer, svc: SuiteMcpServices) -> None:
     @server.tool()
     async def taobao_cart_remove(cart_id: str) -> dict[str, Any]:
         """在购物车页点击删除指定 cartId 条目（不可逆写操作）。"""
-        tb = require_svc(svc.taobao, "taobao_cli_service")
+        tb = require_svc(svc.taobao, "taobao_service")
         return await call_http_tool(tb.cart_remove(cart_id))
 
     @server.tool()

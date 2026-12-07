@@ -1,7 +1,7 @@
 {
   "mcpServers": {
-    "chrome-cdp-tunnel-debug": {
-      "serverUrl": "http://127.0.0.1:19000/mcp",
+    "chrome-cdp-suite": {
+      "serverUrl": "http://127.0.0.1:19100/mcp",
       "headers": {
         "Authorization": "Bearer REPLACE_WITH_API_TOKEN_OR_REMOVE_HEADERS_IF_UNSET"
       }

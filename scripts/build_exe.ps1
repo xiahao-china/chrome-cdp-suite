@@ -43,7 +43,6 @@ if (Test-Path $specDir) {
     Remove-Item -Recurse -Force $specDir
 }
 
-$taobaoCliSrc = Join-Path $root "taobao_cli"
 $assetsSrc = Join-Path $root "app\assets"
 
 Write-Host "[build] Packaging single-file executable with PyInstaller..."
@@ -67,7 +66,6 @@ Write-Host "[build] Packaging single-file executable with PyInstaller..."
     --collect-submodules "httpx" `
     --collect-submodules "aiosqlite" `
     --collect-submodules "PIL" `
-    --add-data "$taobaoCliSrc;taobao_cli" `
     --add-data "$assetsSrc;app\assets" `
     "run_launcher.py"
 

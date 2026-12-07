@@ -36,7 +36,7 @@ def create_suite_app(
     *,
     enable_services: bool = True,
     tunnel_client_override: TunnelClient | None = None,
-    taobao_cli_service_override: Any | None = None,
+    taobao_service_override: Any | None = None,
 ) -> FastAPI:
     mcp_services = SuiteMcpServices()
     mcp_server = build_suite_mcp(mcp_services)
@@ -119,7 +119,7 @@ def create_suite_app(
                 app.state.boss_service = boss_service
 
                 # 3. 初始化淘宝纯 Playwright DOM 服务与买家晒图服务
-                taobao_service = taobao_cli_service_override or TaobaoDomService(
+                taobao_service = taobao_service_override or TaobaoDomService(
                     tunnel_client=tunnel_client,
                     runtime_dir=settings.data_path / "taobao_runtime",
                 )
@@ -127,7 +127,7 @@ def create_suite_app(
                     tunnel_client=tunnel_client,
                     runtime_dir=settings.data_path / "taobao_runtime",
                 )
-                app.state.taobao_cli_service = taobao_service
+                app.state.taobao_service = taobao_service
                 app.state.taobao_media_service = taobao_media_service
 
                 # 4. 注入统一 MCP 服务容器
@@ -202,7 +202,7 @@ def create_suite_app(
             except TunnelClientError as exc:
                 tunnel_health = {"cdp_connected": False, "error": str(exc)}
         boss_svc = getattr(request.app.state, "boss_service", None)
-        taobao_svc = getattr(request.app.state, "taobao_cli_service", None)
+        taobao_svc = getattr(request.app.state, "taobao_service", None)
         gemini_browser = getattr(request.app.state, "gemini_browser", None)
         return {
             "status": "ok",

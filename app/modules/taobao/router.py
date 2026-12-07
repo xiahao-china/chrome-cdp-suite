@@ -21,7 +21,7 @@ router = APIRouter(prefix="/taobao", tags=["Taobao"])
 
 
 def _require_taobao_service(request: Request):
-    svc = getattr(request.app.state, "taobao_cli_service", None)
+    svc = getattr(request.app.state, "taobao_service", None)
     if svc is None:
         raise HTTPException(status_code=503, detail="淘宝模块服务尚未就绪")
     return svc
@@ -36,7 +36,7 @@ def _require_taobao_media_service(request: Request):
 
 @router.get("/health")
 async def taobao_health(request: Request) -> dict[str, Any]:
-    svc = getattr(request.app.state, "taobao_cli_service", None)
+    svc = getattr(request.app.state, "taobao_service", None)
     if svc is None:
         return {"ok": False, "detail": "淘宝模块未初始化"}
     return await svc.health()

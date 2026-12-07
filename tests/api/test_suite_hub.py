@@ -18,7 +18,6 @@ from app import launcher
 from app.client.tunnel_client import TunnelClient
 from app.core.config import Settings, settings
 from app.core.instance_marker import RunningInstance
-from app.modules.taobao.cli_service import TaobaoCliService
 from app.suite_main import create_suite_app
 from app.suite_mcp import SUITE_TOOL_NAMES
 
@@ -105,26 +104,25 @@ async def test_suite_hub_lifespan_routes_and_21_mcp_tools(
     )
     tunnel_client = TunnelClient("http://127.0.0.1:19000", http_client=mock_http)
 
-    cli_dir = tmp_path / "taobao_cli"
-    (cli_dir / "bin").mkdir(parents=True)
-    (cli_dir / "bin" / "taobao.js").write_text("// stub", encoding="utf-8")
+    class _StubTaobaoService:
+        async def health(self) -> dict[str, Any]:
+            return {"ok": True, "mode": "playwright_dom", "cdp_connected": True}
 
-    class _StubTaobaoCliService(TaobaoCliService):
-        async def run_cli(self, *args: str, timeout_s: float | None = None) -> dict[str, Any]:
-            return {"ok": True, "operation": args[0], "data": {"args": list(args)}}
+        async def search(
+            self, *, keyword: str, limit: int = 20, page: int = 1, sort: str = "default"
+        ) -> dict[str, Any]:
+            return {
+                "ok": True,
+                "operation": "search",
+                "data": {"keyword": keyword, "limit": limit, "page": page, "sort": sort},
+            }
 
-    taobao_svc = _StubTaobaoCliService(
-        tunnel_url="http://127.0.0.1:19000",
-        tunnel_client=tunnel_client,
-        cli_dir=cli_dir,
-        runtime_dir=tmp_path / "data" / "taobao_runtime",
-        node_bin="node",
-    )
+    taobao_svc = _StubTaobaoService()
 
     app = create_suite_app(
         enable_services=True,
         tunnel_client_override=tunnel_client,
-        taobao_cli_service_override=taobao_svc,
+        taobao_service_override=taobao_svc,
     )
     async with app.router.lifespan_context(app):
         tools = await app.state.mcp.list_tools()
