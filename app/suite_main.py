@@ -26,6 +26,7 @@ from app.modules.gemini.task_queue import TaskQueue
 from app.modules.gemini.task_runner import TaskRunner
 from app.modules.gemini.task_service import TaskService
 from app.modules.taobao.cli_service import TaobaoCliService
+from app.modules.taobao.media_service import TaobaoMediaService
 from app.modules.taobao.router import router as taobao_router
 from app.schemas.tunnel import ProbeOriginRequest, ResetBreakerRequest
 from app.suite_mcp import SuiteMcpServices, build_suite_mcp, build_suite_mcp_app
@@ -79,7 +80,7 @@ def create_suite_app(
                 await gemini_runner.start()
                 app.state.gemini_runner = gemini_runner
 
-                gemini_task_service = TaskService(gemini_db, gemini_queue)
+                gemini_task_service = TaskService(gemini_db, gemini_queue, runner=gemini_runner)
                 gemini_session_service = SessionService(gemini_db, gemini_browser)
                 app.state.gemini_task_service = gemini_task_service
                 app.state.gemini_session_service = gemini_session_service
@@ -96,6 +97,8 @@ def create_suite_app(
                 boss_throttle = RequestThrottle(
                     delay_min=settings.boss_pace_min,
                     delay_max=settings.boss_pace_max,
+                    detail_delay_min=settings.boss_detail_pace_min,
+                    detail_delay_max=settings.boss_detail_pace_max,
                     batch_min_count=max(1, settings.boss_cooldown_min_reqs),
                     batch_max_count=max(1, settings.boss_cooldown_max_reqs),
                     cooldown_min_sec=settings.boss_cooldown_min_s,
@@ -115,13 +118,18 @@ def create_suite_app(
                 )
                 app.state.boss_service = boss_service
 
-                # 3. 初始化淘宝 CLI 能力模块（自动关联 19000/compat/taobao）
+                # 3. 初始化淘宝 CLI 与买家晒图服务（自动关联 19000/compat/taobao）
                 taobao_service = taobao_cli_service_override or TaobaoCliService(
                     tunnel_url=settings.tunnel_base_url,
                     tunnel_client=tunnel_client,
                     runtime_dir=settings.data_path / "taobao_runtime",
                 )
+                taobao_media_service = TaobaoMediaService(
+                    tunnel_client=tunnel_client,
+                    runtime_dir=settings.data_path / "taobao_runtime",
+                )
                 app.state.taobao_cli_service = taobao_service
+                app.state.taobao_media_service = taobao_media_service
 
                 # 4. 注入统一 MCP 服务容器
                 mcp_services.tunnel_client = tunnel_client
@@ -129,6 +137,7 @@ def create_suite_app(
                 mcp_services.gemini_session = gemini_session_service
                 mcp_services.boss = boss_service
                 mcp_services.taobao = taobao_service
+                mcp_services.taobao_media = taobao_media_service
             except Exception:
                 if gemini_runner is not None:
                     with suppress(Exception):

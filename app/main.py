@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
@@ -20,6 +21,7 @@ from app.api.v1 import api_router
 from app.core.config import settings
 from app.core.log_buffer import RingBufferLogHandler, RingLogBuffer
 from app.core.security import BearerAuthASGIMiddleware, LocalOnlyMiddleware
+from app.core.win_shutdown import register_shutdown_hook
 from app.engine.tunnel_engine import TunnelEngine
 from app.services.taobao_compat_service import TaobaoCompatService
 from app.services.tunnel_service import TunnelService
@@ -68,6 +70,19 @@ def create_app(
                 app.state.tunnel_service = tunnel_service
                 app.state.taobao_compat_service = taobao_compat_service
                 mcp_services.tunnel = tunnel_service
+                if engine_override is None:
+                    main_loop = asyncio.get_running_loop()
+
+                    def _cleanup_on_exit() -> None:
+                        if engine is None or main_loop.is_closed():
+                            return
+                        with suppress(Exception):
+                            fut = asyncio.run_coroutine_threadsafe(
+                                engine.close_owned_tabs(), main_loop
+                            )
+                            fut.result(timeout=3.0)
+
+                    register_shutdown_hook(_cleanup_on_exit)
             except Exception:
                 if log_handler is not None:
                     app_logger.removeHandler(log_handler)

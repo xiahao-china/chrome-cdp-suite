@@ -12,6 +12,7 @@ from app.modules.taobao.schemas import (
     TaobaoCartRemoveRequest,
     TaobaoDetailRequest,
     TaobaoOrdersRequest,
+    TaobaoReviewPicturesRequest,
     TaobaoSearchRequest,
     TaobaoShopSearchRequest,
 )
@@ -23,6 +24,13 @@ def _require_taobao_service(request: Request):
     svc = getattr(request.app.state, "taobao_cli_service", None)
     if svc is None:
         raise HTTPException(status_code=503, detail="淘宝模块服务尚未就绪")
+    return svc
+
+
+def _require_taobao_media_service(request: Request):
+    svc = getattr(request.app.state, "taobao_media_service", None)
+    if svc is None:
+        raise HTTPException(status_code=503, detail="淘宝晒图服务尚未就绪")
     return svc
 
 
@@ -96,3 +104,21 @@ async def taobao_cart_add(req: TaobaoCartAddRequest, request: Request) -> dict[s
 @router.post("/cart/remove", dependencies=[Depends(verify_token)])
 async def taobao_cart_remove(req: TaobaoCartRemoveRequest, request: Request) -> dict[str, Any]:
     return await _require_taobao_service(request).cart_remove(req.cart_id)
+
+
+@router.post("/reviews/pictures", dependencies=[Depends(verify_token)])
+async def taobao_review_pictures(
+    req: TaobaoReviewPicturesRequest, request: Request
+) -> dict[str, Any]:
+    return await _require_taobao_media_service(request).fetch_review_pictures(
+        req.item_id,
+        page=req.page,
+        page_size=req.page_size,
+        max_pages=req.max_pages,
+        download=req.download,
+        compress=req.compress,
+        max_edge=req.max_edge,
+        max_kb=req.max_kb,
+        pack_zip=req.pack_zip,
+        max_images=req.max_images,
+    )

@@ -69,7 +69,11 @@ def _allowed_attachment_roots() -> list[Path]:
     configured = getattr(settings, "allowed_attachment_dirs", None) or []
     if configured:
         return [Path(d).expanduser().resolve() for d in configured]
-    return [Path.cwd().resolve(), Path(tempfile.gettempdir()).resolve()]
+    return [
+        Path.cwd().resolve(),
+        settings.data_path.resolve(),
+        Path(tempfile.gettempdir()).resolve(),
+    ]
 
 
 # 校验单个附件路径的合法性、敏感性、白名单沙箱与存在性，返回解析后的绝对路径
@@ -110,9 +114,14 @@ def _validate_download_dir(raw_dir: str) -> str:
 # 任务提交与查询业务服务
 class TaskService:
     # 注入数据库封装与进程内异步任务队列
-    def __init__(self, db, queue: TaskQueue) -> None:
+    def __init__(self, db, queue: TaskQueue, runner=None) -> None:
         self.db = db
         self.queue = queue
+        self.runner = runner
+
+    # 绑定运行中的 TaskRunner，便于取消正在执行中的任务
+    def attach_runner(self, runner) -> None:
+        self.runner = runner
 
     # 校验 thread_id/topic（同 topic 自动复用活跃会话）与沙箱路径，落库 queued 后入队
     async def submit(self, req: TaskSubmitRequest) -> str:
@@ -226,4 +235,32 @@ class TaskService:
             content=row["result_body"],
             code_blocks=None,
             files=downloaded,
+        )
+
+    # 取消指定任务：queued 直接标 cancelled，running 触发运行器 cancel_event 并更新状态
+    async def cancel(self, task_id: str) -> TaskStatusItem:
+        row = await tasks_repo.get(self.db.conn, task_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail=f"任务不存在: {task_id}")
+
+        status = row["status"]
+        if status in ("done", "failed", "interrupted", "cancelled"):
+            return TaskStatusItem(
+                task_id=task_id,
+                status=status,
+                thread_id=row["thread_id"],
+                error=row["error"],
+            )
+
+        if self.runner is not None:
+            self.runner.cancel_task(task_id)
+
+        async with self.db.write_tx() as conn:
+            await tasks_repo.mark_cancelled(conn, task_id, error="cancelled by operator")
+
+        return TaskStatusItem(
+            task_id=task_id,
+            status="cancelled",
+            thread_id=row["thread_id"],
+            error="cancelled by operator",
         )

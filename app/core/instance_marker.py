@@ -33,6 +33,8 @@ STATUS_INFO_LENGTH_MISMATCH = 0xC0000004
 
 # 开发态 Python 可执行文件名集合
 _PYTHON_EXE_NAMES = frozenset({"python.exe", "pythonw.exe", "python", "python3"})
+# 冻结态 19000 底座影子副本可执行文件名
+SHADOW_TUNNEL_EXE_NAME = "cdp-tunnel-host.exe"
 # 同级热插拔客户端项目名集合（扫描开发态进程时显式排除，避免与本底座串台）
 _SIBLING_SERVICES = ("gemini-web-bridge", "boss-zhipin-bridge", "taobao-script-search")
 
@@ -51,6 +53,7 @@ class RunningInstance:
     started_at: str | None = None
     mode: str | None = None
     cdp_mode: str | None = None
+    exe_sha256: str | None = None
 
 
 # Win32 FILETIME 结构体（64 位时间戳，高低 32 位拆分）
@@ -269,6 +272,7 @@ def write_pid_marker(
     port: int,
     log_file: Path,
     cdp_mode: str | None = None,
+    exe_sha256: str | None = None,
 ) -> None:
     marker_path.parent.mkdir(parents=True, exist_ok=True)
     pid = os.getpid()
@@ -278,6 +282,7 @@ def write_pid_marker(
         "ppid": os.getppid(),
         "create_time": get_process_create_time(pid),
         "exe": str(Path(sys.executable).resolve()),
+        "exe_sha256": exe_sha256,
         "mode": mode,
         "cdp_mode": cdp_mode,
         "host": host,
@@ -360,6 +365,7 @@ def read_valid_pid_marker(
         started_at=data.get("started_at"),
         mode=data.get("mode"),
         cdp_mode=data.get("cdp_mode"),
+        exe_sha256=data.get("exe_sha256"),
     )
 
 
@@ -395,16 +401,29 @@ def _is_matching_dev_cmdline(
 
 
 # 按角色（tunnel / suite）过滤同一可执行文件衍生的不同后台进程
-def _matches_role(cmdline: str | None, role: str | None) -> bool:
+def _matches_role(cmdline: str | None, role: str | None, *, exe_name: str = "") -> bool:
     if role is None:
         return True
     tokens = (cmdline or "").lower().split()
-    is_tunnel = "--tunnel-serve" in tokens
+    is_shadow = exe_name.lower() == SHADOW_TUNNEL_EXE_NAME
+    is_tunnel = "--tunnel-serve" in tokens or is_shadow
     if role == "tunnel":
         return is_tunnel
     if role == "suite":
         return (not is_tunnel) and ("--serve" in tokens or "--foreground" in tokens)
     return True
+
+
+# 计算冻结态允许匹配的程序路径（包含主程序与 data/runtime/cdp-tunnel-host.exe 影子副本）
+def _frozen_candidate_paths(current_exe: Path) -> tuple[set[str], set[str]]:
+    resolved = current_exe.resolve()
+    paths = {resolved}
+    if resolved.name.lower() == SHADOW_TUNNEL_EXE_NAME:
+        if len(resolved.parents) >= 3:
+            paths.add((resolved.parents[2] / "chrome-cdp-tunnel.exe").resolve())
+    else:
+        paths.add((resolved.parent / "data" / "runtime" / SHADOW_TUNNEL_EXE_NAME).resolve())
+    return {p.name.lower() for p in paths}, {_norm_path(p) for p in paths}
 
 
 # 通过操作系统进程表扫描仍在运行的相同服务进程（兼容 frozen exe 与 Windows venv shim）
@@ -415,8 +434,7 @@ def find_running_by_process_scan(
     exclude_pids: set[int],
     role: str | None = None,
 ) -> list[RunningInstance]:
-    target_norm = _norm_path(current_exe)
-    target_name = current_exe.name.lower()
+    allowed_names, allowed_norms = _frozen_candidate_paths(current_exe)
     matches: list[RunningInstance] = []
 
     for pid, ppid, exe_name in list_os_processes():
@@ -424,13 +442,15 @@ def find_running_by_process_scan(
             continue
         exe_lower = exe_name.lower()
         if frozen:
-            if exe_lower != target_name:
+            if exe_lower not in allowed_names:
                 continue
             actual_exe = get_process_exe(pid)
-            if actual_exe and _norm_path(actual_exe) != target_norm:
+            if actual_exe and _norm_path(actual_exe) not in allowed_norms:
                 continue
             cmdline = get_process_cmdline(pid)
-            if _is_control_cli_cmdline(cmdline) or not _matches_role(cmdline, role):
+            if _is_control_cli_cmdline(cmdline) or not _matches_role(
+                cmdline, role, exe_name=exe_name
+            ):
                 continue
             matches.append(
                 RunningInstance(
@@ -445,7 +465,9 @@ def find_running_by_process_scan(
             if not _is_python_exe(exe_lower):
                 continue
             cmdline = get_process_cmdline(pid)
-            if not _is_matching_dev_cmdline(cmdline) or not _matches_role(cmdline, role):
+            if not _is_matching_dev_cmdline(cmdline) or not _matches_role(
+                cmdline, role, exe_name=exe_name
+            ):
                 continue
             actual_exe = get_process_exe(pid)
             matches.append(

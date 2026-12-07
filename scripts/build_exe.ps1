@@ -9,12 +9,13 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$env:UV_LINK_MODE = "copy"
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
 $py = Join-Path $root ".venv\Scripts\python.exe"
 if (-not (Test-Path $py)) {
-    throw "Virtualenv not found at $py. Run uv sync --group dev --group build first."
+    throw "Virtualenv not found at $py. Run uv sync --link-mode=copy --group dev --group build first."
 }
 
 if (-not $SkipTests) {
@@ -29,13 +30,18 @@ $outFull = Join-Path $root $OutDir
 $buildWork = Join-Path $root "build\pyinstaller"
 $specDir = Join-Path $root "build"
 
-if (Test-Path $outFull) {
-    Remove-Item -Recurse -Force $outFull
+New-Item -ItemType Directory -Path $outFull -Force | Out-Null
+$targetExe = Join-Path $outFull "chrome-cdp-tunnel.exe"
+if (Test-Path $targetExe) {
+    try {
+        Remove-Item -LiteralPath $targetExe -Force -ErrorAction Stop
+    } catch {
+        throw "Cannot overwrite $targetExe (likely locked by running 19100 suite). Run: `"$targetExe`" --stop --no-pause (keeps 19000 tunnel alive) and retry."
+    }
 }
 if (Test-Path $specDir) {
     Remove-Item -Recurse -Force $specDir
 }
-New-Item -ItemType Directory -Path $outFull -Force | Out-Null
 
 $taobaoCliSrc = Join-Path $root "taobao_cli"
 
@@ -59,6 +65,7 @@ Write-Host "[build] Packaging single-file executable with PyInstaller..."
     --collect-submodules "pydantic_settings" `
     --collect-submodules "httpx" `
     --collect-submodules "aiosqlite" `
+    --collect-submodules "PIL" `
     --add-data "$taobaoCliSrc;taobao_cli" `
     "app\launcher.py"
 

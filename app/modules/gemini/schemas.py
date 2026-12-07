@@ -48,7 +48,7 @@ class SessionActionResponse(BaseModel):
 
 
 # 任务状态、结果模式与对话模式枚举
-TaskStatus = Literal["queued", "running", "done", "failed", "interrupted"]
+TaskStatus = Literal["queued", "running", "done", "failed", "interrupted", "cancelled"]
 ResultMode = Literal["code", "markdown"]
 ChatMode = Literal["chat", "task"]
 

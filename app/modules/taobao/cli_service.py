@@ -8,6 +8,7 @@ import asyncio
 import json
 import os
 import shutil
+import subprocess
 import sys
 from contextlib import suppress
 from pathlib import Path
@@ -102,12 +103,22 @@ class TaobaoCliService:
             "--runtime-dir",
             str(self.runtime_dir),
         ]
+        extra_kwargs: dict[str, Any] = {}
+        if os.name == "nt":
+            si = subprocess.STARTUPINFO()
+            si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            si.wShowWindow = subprocess.SW_HIDE
+            extra_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            extra_kwargs["startupinfo"] = si
+
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             cwd=str(self.cli_dir),
             env=env,
+            stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            **extra_kwargs,
         )
         eff_timeout = timeout_s or self.timeout_s
         try:

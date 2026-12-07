@@ -345,20 +345,8 @@ class BossService:
 
         detail_dict: dict[str, Any] | None = None
 
-        # 优先使用 encrypt_job_id 走 /wapi/zpgeek/job/detail.json（信息最全）
-        if encrypt_job_id:
-            try:
-                raw_detail = await self.driver.fetch_job_detail(encrypt_job_id)
-                zp_data = field_dict(raw_detail, "zpData")
-                detail_dict = parse_job_detail_payload(zp_data, fallback_security_id=security_id)
-            except RiskLockActiveError as exc:
-                self._raise_http_for_error(exc)
-            except BossApiError as exc:
-                if exc.rate_limited or not security_id:
-                    self._raise_http_for_error(exc)
-
-        # 若未拿到详情且具备 security_id，则在浏览器上下文调用 /wapi/zpgeek/job/card.json
-        if detail_dict is None and security_id:
+        # 1. 有 security_id 时优先走 /wapi/zpgeek/job/card.json（贴近网页真实点击）
+        if security_id:
             try:
                 raw_card = await self.driver.fetch_job_card(security_id, lid)
                 zp_data = field_dict(raw_card, "zpData")
@@ -367,8 +355,44 @@ class BossService:
                     fallback_security_id=security_id,
                     fallback_job_id=encrypt_job_id,
                 )
-            except Exception as exc:
+            except RiskLockActiveError as exc:
                 self._raise_http_for_error(exc)
+            except BossApiError as exc:
+                if exc.rate_limited or req.card_only or not encrypt_job_id:
+                    self._raise_http_for_error(exc)
+            except Exception as exc:
+                if req.card_only or not encrypt_job_id:
+                    self._raise_http_for_error(exc)
+
+        # 2. 未走 card.json 或缺少 JD 正文且允许回退时，再按慢节流调 detail.json
+        need_detail_fallback = (
+            not req.card_only
+            and bool(encrypt_job_id)
+            and (
+                detail_dict is None
+                or not str(detail_dict.get("description") or "").strip()
+            )
+        )
+        if need_detail_fallback:
+            try:
+                raw_detail = await self.driver.fetch_job_detail(encrypt_job_id)
+                zp_data = field_dict(raw_detail, "zpData")
+                parsed_detail = parse_job_detail_payload(
+                    zp_data, fallback_security_id=security_id
+                )
+                if detail_dict is None:
+                    detail_dict = parsed_detail
+                else:
+                    for key, val in parsed_detail.items():
+                        if val and not detail_dict.get(key):
+                            detail_dict[key] = val
+            except Exception as exc:
+                if detail_dict is None:
+                    self._raise_http_for_error(exc)
+                if isinstance(exc, RiskLockActiveError) or (
+                    isinstance(exc, BossApiError) and exc.rate_limited
+                ):
+                    self._raise_http_for_error(exc)
 
         if detail_dict is None:
             raise HTTPException(status_code=404, detail="职位不存在、已下架或未返回有效详情数据")

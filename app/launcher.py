@@ -16,9 +16,11 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import multiprocessing
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -29,6 +31,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from app.core.instance_marker import (
+    SHADOW_TUNNEL_EXE_NAME,
     RunningInstance,
     find_all_running_instances,
     find_existing_instance,
@@ -43,6 +46,7 @@ from app.engine.cdp import default_chrome_user_data_dir, parse_devtools_active_p
 # 后台日志轮转阈值（5 MiB）与等待服务端口就绪的最大超时秒数
 _MAX_LOG_BYTES = 5 * 1024 * 1024
 _BG_READY_TIMEOUT_SEC = 195.0
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 # 强制将标准输出/错误流切换为 UTF-8，避免 Windows PowerShell / cmd 中文输出乱码
@@ -53,11 +57,64 @@ def _configure_console_utf8() -> None:
                 stream.reconfigure(encoding="utf-8", errors="replace")
 
 
-# 推导服务运行目录：PyInstaller 打包态取 exe 所在目录，源码态取仓库根目录
-def _resolve_runtime_dir() -> Path:
+# 推导服务运行目录：显式参数 > CDP_RUNTIME_DIR > 影子副本自动上溯 > exe 所在目录 / 仓库根目录
+def _resolve_runtime_dir(runtime_dir_arg: str | None = None) -> Path:
+    if runtime_dir_arg:
+        return Path(runtime_dir_arg).expanduser().resolve()
+    env_dir = os.environ.get("CDP_RUNTIME_DIR")
+    if env_dir:
+        return Path(env_dir).expanduser().resolve()
     if getattr(sys, "frozen", False):
-        return Path(sys.executable).resolve().parent
+        exe = Path(sys.executable).resolve()
+        if (
+            exe.name.lower() == SHADOW_TUNNEL_EXE_NAME
+            and len(exe.parents) >= 3
+            and exe.parent.name.lower() == "runtime"
+            and exe.parent.parent.name.lower() == "data"
+        ):
+            return exe.parents[2]
+        return exe.parent
     return Path(__file__).resolve().parent.parent
+
+
+# 计算文件 SHA-256 摘要，用于影子副本比对与版本提示
+def _compute_file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fp:
+        for chunk in iter(lambda: fp.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+# 为 19000 底座准备独立影子可执行文件，避免锁死 dist 下的主程序致使重筑失败
+def _prepare_tunnel_shadow_executable(runtime_dir: Path, *, frozen: bool) -> Path:
+    src = Path(sys.executable).resolve()
+    if not frozen:
+        return src
+    dst_dir = runtime_dir / "data" / "runtime"
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    dst = dst_dir / SHADOW_TUNNEL_EXE_NAME
+    src_hash = _compute_file_sha256(src)
+    if dst.is_file():
+        with suppress(OSError):
+            if _compute_file_sha256(dst) == src_hash:
+                return dst
+
+    tmp = dst.with_suffix(".exe.tmp")
+    shutil.copy2(src, tmp)
+    last_exc: OSError | None = None
+    for _ in range(3):
+        try:
+            os.replace(tmp, dst)
+            return dst
+        except OSError as exc:
+            last_exc = exc
+            time.sleep(0.3)
+    with suppress(OSError):
+        tmp.unlink(missing_ok=True)
+    if last_exc is not None:
+        raise last_exc
+    return dst
 
 
 # 判断当前标准输入是否挂载在交互式终端
@@ -133,7 +190,7 @@ def _is_tcp_listening(host: str, port: int) -> bool:
 def _fetch_health_json(host: str, port: int) -> dict | None:
     url = f"http://{_connect_host(host)}:{port}/api/v1/health"
     try:
-        with urllib.request.urlopen(url, timeout=1.5) as resp:
+        with _NO_PROXY_OPENER.open(url, timeout=1.5) as resp:
             if resp.status == 200:
                 return json.loads(resp.read().decode("utf-8"))
     except Exception:
@@ -147,7 +204,26 @@ def _post_compat_cleanup(host: str, port: int) -> None:
     req = urllib.request.Request(url, data=b"{}", method="POST")
     req.add_header("Content-Type", "application/json")
     with suppress(Exception):
-        with urllib.request.urlopen(req, timeout=2.0):
+        with _NO_PROXY_OPENER.open(req, timeout=2.0):
+            pass
+
+
+# 同步通知 19000 底座关闭自建命名空间标签页（--stop 与 --stop --all 提前清理使用）
+def _post_tabs_cleanup(
+    host: str,
+    port: int,
+    *,
+    namespaces: list[str] | None = None,
+    api_token: str | None = None,
+) -> None:
+    url = f"http://{_connect_host(host)}:{port}/api/v1/tabs/cleanup"
+    body = json.dumps({"namespaces": namespaces}).encode("utf-8")
+    req = urllib.request.Request(url, data=body, method="POST")
+    req.add_header("Content-Type", "application/json")
+    if api_token:
+        req.add_header("Authorization", f"Bearer {api_token}")
+    with suppress(Exception):
+        with _NO_PROXY_OPENER.open(req, timeout=3.0):
             pass
 
 
@@ -227,13 +303,14 @@ def _read_new_log_tail(log_path: Path, offset: int, max_chars: int = 1200) -> st
         return ""
 
 
-# 启动跨平台脱离式无窗口后台子进程（Windows 上尝试脱离当前 Job 对象以长期保活）
+# 启动跨平台脱离式无窗口后台子进程（Windows 上不使用互斥的 DETACHED_PROCESS，防止残留黑框）
 def _popen_detached_background(
     cmd: list[str],
     *,
     runtime_dir: Path,
     log_path: Path,
     allow_breakaway: bool = True,
+    extra_env: dict[str, str] | None = None,
 ) -> subprocess.Popen[bytes]:
     env = os.environ.copy()
     # 清除 PyInstaller --onefile 引导层注入的临时目录环境变量，确保脱离启动壳的后台进程
@@ -243,6 +320,8 @@ def _popen_detached_background(
             env.pop(env_key, None)
     env["PYTHONUTF8"] = "1"
     env["PYTHONUNBUFFERED"] = "1"
+    if extra_env:
+        env.update(extra_env)
 
     base_kwargs: dict = {
         "cwd": str(runtime_dir),
@@ -251,11 +330,14 @@ def _popen_detached_background(
         "close_fds": True,
     }
     if os.name == "nt":
-        no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        new_grp = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-        detached = getattr(subprocess, "DETACHED_PROCESS", 0)
+        no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        new_grp = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
         breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
-        flags = no_win | new_grp | detached | (breakaway if allow_breakaway else 0)
+        flags = no_win | new_grp | (breakaway if allow_breakaway else 0)
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        si.wShowWindow = subprocess.SW_HIDE
+        base_kwargs["startupinfo"] = si
         with log_path.open("ab") as log_fp:
             try:
                 return subprocess.Popen(
@@ -331,7 +413,7 @@ def _print_suite_banner(
     )
     print(f"  运行目录 : {runtime_dir}")
     print(f"  中枢 PID : {pid}")
-    print(f"  统一 MCP : {suite_base}/mcp  （含 Gemini + BOSS + 淘宝 + Debug 共 21 工具）")
+    print(f"  统一 MCP : {suite_base}/mcp  （含 Gemini + BOSS + 淘宝 + Debug 共 22 工具）")
     print(f"  中枢健康 : {suite_base}/api/v1/health")
     print(f"  Gemini   : {suite_base}/api/v1/gemini/tasks")
     print(f"  BOSS直聘 : {suite_base}/api/v1/boss/jobs/search")
@@ -384,23 +466,33 @@ def _spawn_background_server(
     host: str | None = None,
     port: int | None = None,
     require_cdp_connected: bool = False,
+    executable_override: Path | None = None,
+    extra_args: list[str] | None = None,
+    extra_env: dict[str, str] | None = None,
 ) -> RunningInstance | None:
     target_host = host or settings_obj.host
     target_port = port or settings_obj.port
     _rotate_log_if_needed(log_path)
     offset = log_path.stat().st_size if log_path.is_file() else 0
 
+    exe = str(executable_override) if executable_override is not None else sys.executable
+    tail_args = list(extra_args or [])
     cmd = (
-        [sys.executable, serve_flag]
+        [exe, serve_flag, *tail_args]
         if frozen
-        else [sys.executable, "-m", "app.launcher", serve_flag]
+        else [exe, "-m", "app.launcher", serve_flag, *tail_args]
     )
     if role == "tunnel":
         print("[cdp-tunnel] 正在后台启动持久化 CDP 隧道（首次如弹窗请在 Chrome 点一次「允许」）...")
     else:
         print("[cdp-suite] 正在后台启动三合一能力中枢 (Gemini + BOSS + 淘宝 + Debug)...")
 
-    proc = _popen_detached_background(cmd, runtime_dir=runtime_dir, log_path=log_path)
+    proc = _popen_detached_background(
+        cmd,
+        runtime_dir=runtime_dir,
+        log_path=log_path,
+        extra_env=extra_env,
+    )
 
     deadline = time.monotonic() + _BG_READY_TIMEOUT_SEC
     while time.monotonic() < deadline:
@@ -440,7 +532,7 @@ def _spawn_background_server(
     raise TimeoutError(msg)
 
 
-# 确保 19000 持久化 CDP 隧道在线（在线则直接复用、零 Chrome 弹窗；不在线则自动拉起独立后台隧道）
+# 确保 19000 持久化 CDP 隧道在线（在线则直接复用、零 Chrome 弹窗；不在线则自动拉起独立影子后台隧道）
 def _ensure_persistent_tunnel_running(
     settings_obj,
     runtime_dir: Path,
@@ -451,11 +543,19 @@ def _ensure_persistent_tunnel_running(
 ) -> RunningInstance | None:
     health = _fetch_health_json(settings_obj.host, settings_obj.port)
     if health and health.get("cdp_connected"):
+        inst = _find_role_instance(tunnel_marker, "tunnel")
         print(
             f"[cdp-suite] 检测到持久化 CDP 隧道 ({settings_obj.tunnel_base_url}) 已在线，"
             "直接通过隧道通信复用（零二次 Chrome 弹窗）。"
         )
-        return _find_role_instance(tunnel_marker, "tunnel")
+        if frozen and inst is not None and inst.exe_sha256:
+            with suppress(OSError):
+                if inst.exe_sha256 != _compute_file_sha256(Path(sys.executable).resolve()):
+                    print(
+                        "[cdp-suite] 提示：检测到新版主程序，当前继续复用已连接的 19000 底座；"
+                        "如需升级底座请执行 --stop --all 后重启。"
+                    )
+        return inst
 
     if _is_tcp_listening(settings_obj.host, settings_obj.port):
         raise RuntimeError(
@@ -464,12 +564,29 @@ def _ensure_persistent_tunnel_running(
         )
 
     prepare_cdp_mode(settings_obj, runtime_dir)
+    if frozen:
+        shadow_exe = _prepare_tunnel_shadow_executable(runtime_dir, frozen=True)
+        return _spawn_background_server(
+            settings_obj,
+            runtime_dir,
+            tunnel_marker,
+            tunnel_log,
+            frozen=True,
+            serve_flag="--tunnel-serve",
+            role="tunnel",
+            host=settings_obj.host,
+            port=settings_obj.port,
+            require_cdp_connected=True,
+            executable_override=shadow_exe,
+            extra_args=["--runtime-dir", str(runtime_dir)],
+            extra_env={"CDP_RUNTIME_DIR": str(runtime_dir)},
+        )
     return _spawn_background_server(
         settings_obj,
         runtime_dir,
         tunnel_marker,
         tunnel_log,
-        frozen=frozen,
+        frozen=False,
         serve_flag="--tunnel-serve",
         role="tunnel",
         host=settings_obj.host,
@@ -502,6 +619,11 @@ def _run_tunnel_server(
             "请检查或修改 .env 中的 CDP_TUNNEL_PORT 后重试。"
         )
 
+    exe_hash = (
+        _compute_file_sha256(Path(sys.executable).resolve())
+        if getattr(sys, "frozen", False)
+        else None
+    )
     write_pid_marker(
         marker_path,
         mode=mode,
@@ -509,6 +631,7 @@ def _run_tunnel_server(
         port=settings_obj.port,
         log_file=log_path,
         cdp_mode=settings_obj.cdp_mode,
+        exe_sha256=exe_hash,
     )
     try:
         prepare_cdp_mode(settings_obj, runtime_dir)
@@ -519,6 +642,7 @@ def _run_tunnel_server(
             port=settings_obj.port,
             log_file=log_path,
             cdp_mode=settings_obj.cdp_mode,
+            exe_sha256=exe_hash,
         )
         _print_banner(
             settings_obj,
@@ -687,7 +811,7 @@ def _stop_role_instances(marker_path: Path, role: str, label: str) -> list[int]:
     return stopped_pids
 
 
-# 处理 --stop / --stop --all：默认只停 19100 业务中枢并清业务页签，保留 19000 隧道常驻
+# 处理 --stop / --stop --all：先停 19100 并通过 HTTP 主动清全部业务页签，再按需停 19000
 def _handle_stop(
     settings_obj,
     tunnel_marker: Path,
@@ -696,6 +820,12 @@ def _handle_stop(
     stop_all: bool = False,
 ) -> int:
     stopped_suite = _stop_role_instances(suite_marker, "suite", "三合一能力中枢 (19100)")
+    _post_tabs_cleanup(
+        settings_obj.host,
+        settings_obj.port,
+        namespaces=None if stop_all else ["gemini", "boss", "taobao"],
+        api_token=getattr(settings_obj, "api_token", None),
+    )
     _post_compat_cleanup(settings_obj.host, settings_obj.port)
 
     if stop_all:
@@ -765,6 +895,11 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="退出时不等待按键或短暂停留",
     )
+    parser.add_argument(
+        "--runtime-dir",
+        default=None,
+        help=argparse.SUPPRESS,
+    )
     return parser
 
 
@@ -772,15 +907,19 @@ def _build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     multiprocessing.freeze_support()
     _configure_console_utf8()
-    runtime_dir = _resolve_runtime_dir()
-    os.chdir(runtime_dir)
-
     frozen = getattr(sys, "frozen", False)
     args = _build_parser().parse_args(argv)
+    runtime_dir = (
+        Path(args.runtime_dir).expanduser().resolve()
+        if args.runtime_dir
+        else _resolve_runtime_dir()
+    )
+    os.chdir(runtime_dir)
     interactive_frozen = frozen and not args.no_pause and _is_interactive_tty()
 
     try:
         from app.core.config import settings
+        from app.core.win_shutdown import register_shutdown_hook
 
         tunnel_marker, tunnel_log = resolve_runtime_paths(
             settings.data_path, marker_name="bridge.pid", log_name="tunnel.log"
@@ -806,6 +945,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(_format_existing_notice(existing_t, settings, role="tunnel"))
                 return 0
             prepare_cdp_mode(settings, runtime_dir)
+            shadow_exe = _prepare_tunnel_shadow_executable(runtime_dir, frozen=frozen)
             ready_t = _spawn_background_server(
                 settings,
                 runtime_dir,
@@ -817,6 +957,9 @@ def main(argv: list[str] | None = None) -> int:
                 host=settings.host,
                 port=settings.port,
                 require_cdp_connected=True,
+                executable_override=shadow_exe if frozen else None,
+                extra_args=["--runtime-dir", str(runtime_dir)] if frozen else None,
+                extra_env={"CDP_RUNTIME_DIR": str(runtime_dir)} if frozen else None,
             )
             _print_banner(
                 settings,
@@ -828,6 +971,14 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.serve:
+            register_shutdown_hook(
+                lambda: _post_tabs_cleanup(
+                    settings.host,
+                    settings.port,
+                    namespaces=["gemini", "boss", "taobao"],
+                    api_token=getattr(settings, "api_token", None),
+                )
+            )
             return _run_suite_server(
                 settings,
                 runtime_dir,
@@ -840,6 +991,14 @@ def main(argv: list[str] | None = None) -> int:
             )
 
         if args.foreground:
+            register_shutdown_hook(
+                lambda: _post_tabs_cleanup(
+                    settings.host,
+                    settings.port,
+                    namespaces=["gemini", "boss", "taobao"],
+                    api_token=getattr(settings, "api_token", None),
+                )
+            )
             return _run_suite_server(
                 settings,
                 runtime_dir,
@@ -855,8 +1014,6 @@ def main(argv: list[str] | None = None) -> int:
         existing_suite = _find_role_instance(suite_marker, "suite")
         if existing_suite is not None:
             print(_format_existing_notice(existing_suite, settings, role="suite"))
-            if interactive_frozen:
-                time.sleep(2.0)
             return 0
 
         if _is_tcp_listening(settings.suite_host, settings.suite_port):
@@ -892,9 +1049,6 @@ def main(argv: list[str] | None = None) -> int:
             background=True,
             log_path=suite_log,
         )
-        if interactive_frozen:
-            print("[cdp-suite] 三合一服务已转入后台常驻运行，本窗口 2 秒后自动关闭...")
-            time.sleep(2.0)
         return 0
     except KeyboardInterrupt:
         print("\n[cdp-suite] 收到中断信号，已停止。")

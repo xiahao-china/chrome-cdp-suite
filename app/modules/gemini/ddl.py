@@ -10,29 +10,18 @@
 from __future__ import annotations
 
 # 任务生命周期合法状态枚举
-TASK_STATUSES = ("queued", "running", "done", "failed", "interrupted")
+TASK_STATUSES = ("queued", "running", "done", "failed", "interrupted", "cancelled")
 
-# 核心业务表建表语句（sessions、tasks、dom_events）
-CREATE_TABLES_SQL: list[str] = [
-    """
-    CREATE TABLE IF NOT EXISTS sessions (
-        id               INTEGER PRIMARY KEY,
-        thread_id        TEXT NOT NULL UNIQUE,
-        url              TEXT,
-        model_tier       TEXT,
-        topic            TEXT,
-        is_open          INTEGER NOT NULL DEFAULT 1,
-        created_at       TEXT NOT NULL,
-        last_active_at   TEXT NOT NULL
-    );
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS tasks (
+# tasks 表建表 SQL（供 init_db 首次建表与旧库 CHECK 约束升级复用）
+TASKS_TABLE_SQL = """
+    CREATE TABLE IF NOT EXISTS {table_name} (
         id               INTEGER PRIMARY KEY,
         task_id          TEXT NOT NULL UNIQUE,
         thread_id        TEXT REFERENCES sessions(thread_id) ON DELETE SET NULL,
         status           TEXT NOT NULL DEFAULT 'queued'
-                         CHECK (status IN ('queued','running','done','failed','interrupted')),
+                         CHECK (status IN (
+                             'queued','running','done','failed','interrupted','cancelled'
+                         )),
         model_tier       TEXT,
         mode             TEXT NOT NULL DEFAULT 'markdown' CHECK (mode IN ('code','markdown')),
         chat_mode        TEXT,
@@ -48,7 +37,23 @@ CREATE_TABLES_SQL: list[str] = [
         started_at       TEXT,
         finished_at      TEXT
     );
+"""
+
+# 核心业务表建表语句（sessions、tasks、dom_events）
+CREATE_TABLES_SQL: list[str] = [
+    """
+    CREATE TABLE IF NOT EXISTS sessions (
+        id               INTEGER PRIMARY KEY,
+        thread_id        TEXT NOT NULL UNIQUE,
+        url              TEXT,
+        model_tier       TEXT,
+        topic            TEXT,
+        is_open          INTEGER NOT NULL DEFAULT 1,
+        created_at       TEXT NOT NULL,
+        last_active_at   TEXT NOT NULL
+    );
     """,
+    TASKS_TABLE_SQL.format(table_name="tasks"),
     """
     CREATE TABLE IF NOT EXISTS dom_events (
         id               INTEGER PRIMARY KEY,

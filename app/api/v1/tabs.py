@@ -8,7 +8,12 @@ from fastapi import APIRouter, Depends
 
 from app.api.deps import get_tunnel_service
 from app.core.security import verify_token
-from app.schemas.tunnel import TabEnsureRequest, TabRefreshRequest, TabReleaseRequest
+from app.schemas.tunnel import (
+    TabCleanupRequest,
+    TabEnsureRequest,
+    TabRefreshRequest,
+    TabReleaseRequest,
+)
 from app.services.tunnel_service import TunnelService
 
 router = APIRouter(prefix="/tabs", dependencies=[Depends(verify_token)])
@@ -39,3 +44,12 @@ async def refresh_tab(
     svc: TunnelService = Depends(get_tunnel_service),  # noqa: B008
 ) -> dict[str, Any]:
     return await svc.refresh_tab(req)
+
+
+# 清理指定或全部命名空间下的自建标签页（供退出钩子与 --stop 兜底）
+@router.post("/cleanup")
+async def cleanup_tabs(
+    req: TabCleanupRequest | None = None,
+    svc: TunnelService = Depends(get_tunnel_service),  # noqa: B008
+) -> dict[str, Any]:
+    return await svc.cleanup_tabs(req or TabCleanupRequest())

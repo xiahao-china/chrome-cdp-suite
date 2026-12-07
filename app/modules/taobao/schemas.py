@@ -47,3 +47,17 @@ class TaobaoCartAddRequest(BaseModel):
 # 删购请求（显式写操作）
 class TaobaoCartRemoveRequest(BaseModel):
     cart_id: str = Field(min_length=1)
+
+
+# 买家晒图抓取与可选缩略打包请求
+class TaobaoReviewPicturesRequest(BaseModel):
+    item_id: str = Field(min_length=1)
+    page: int = Field(default=1, ge=1, le=20)
+    page_size: int = Field(default=20, ge=1, le=40)
+    max_pages: int = Field(default=1, ge=1, le=5)
+    download: bool = False
+    compress: bool = True
+    max_edge: int = Field(default=1280, ge=320, le=4096)
+    max_kb: int = Field(default=150, ge=20, le=2048)
+    pack_zip: bool = False
+    max_images: int = Field(default=30, ge=1, le=100)

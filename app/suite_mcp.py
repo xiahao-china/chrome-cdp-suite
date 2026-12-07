@@ -37,7 +37,8 @@ INSTRUCTIONS = (
     "2) BOSS 直聘（只读）：boss_get_status / boss_search_jobs / "
     "boss_get_job_detail / boss_clear_risk_lock；"
     "3) 淘宝（走 19000 /compat/taobao）：taobao_search / taobao_specs / taobao_detail / "
-    "taobao_shop_search / taobao_orders / taobao_cart_list / taobao_cart_add / taobao_cart_remove；"
+    "taobao_shop_search / taobao_orders / taobao_cart_list / taobao_cart_add / "
+    "taobao_cart_remove / taobao_review_pictures；"
     "4) 调试排障：tunnel_debug_overview / tunnel_list_tabs / "
     "tunnel_refresh_namespace / tunnel_probe_origin。"
 )
@@ -64,6 +65,7 @@ SUITE_TOOL_NAMES = (
     "taobao_cart_list",
     "taobao_cart_add",
     "taobao_cart_remove",
+    "taobao_review_pictures",
 )
 
 
@@ -74,6 +76,7 @@ class SuiteMcpServices:
     gemini_session: Any = None
     boss: Any = None
     taobao: Any = None
+    taobao_media: Any = None
 
 
 def _require_svc(svc: Any, name: str) -> Any:
@@ -295,14 +298,16 @@ def build_suite_mcp(services: SuiteMcpServices | None = None) -> MCPServer:
         encrypt_job_id: str | None = None,
         job_url: str | None = None,
         lid: str | None = None,
+        card_only: bool = False,
     ) -> dict[str, Any]:
-        """在共享 Chrome 内只读读取单个职位完整 JD。"""
+        """在共享 Chrome 内只读读取单个职位完整 JD（优先走列表上下文 card.json）。"""
         boss_svc = _require_svc(svc.boss, "boss_service")
         req = JobDetailRequest(
             security_id=security_id,
             encrypt_job_id=encrypt_job_id,
             job_url=job_url,
             lid=lid,
+            card_only=card_only,
         )
         try:
             return (await boss_svc.get_job_detail(req)).model_dump()
@@ -408,6 +413,37 @@ def build_suite_mcp(services: SuiteMcpServices | None = None) -> MCPServer:
         """从购物车删除指定 cartId 条目（不可逆写操作）。"""
         try:
             return await _require_svc(svc.taobao, "taobao_cli_service").cart_remove(cart_id)
+        except HTTPException as exc:
+            raise ValueError(f"HTTP {exc.status_code}: {exc.detail}") from exc
+
+    @server.tool()
+    async def taobao_review_pictures(
+        item_id: str,
+        page: int = 1,
+        page_size: int = 20,
+        max_pages: int = 1,
+        download: bool = False,
+        compress: bool = True,
+        max_edge: int = 1280,
+        max_kb: int = 150,
+        pack_zip: bool = False,
+        max_images: int = 30,
+    ) -> dict[str, Any]:
+        """抓取淘宝商品带图评价晒图链接，并支持缩略压缩与 ZIP 打包喂给 Gemini。"""
+        try:
+            media_svc = _require_svc(svc.taobao_media, "taobao_media_service")
+            return await media_svc.fetch_review_pictures(
+                item_id=item_id,
+                page=page,
+                page_size=page_size,
+                max_pages=max_pages,
+                download=download,
+                compress=compress,
+                max_edge=max_edge,
+                max_kb=max_kb,
+                pack_zip=pack_zip,
+                max_images=max_images,
+            )
         except HTTPException as exc:
             raise ValueError(f"HTTP {exc.status_code}: {exc.detail}") from exc
 

@@ -12,7 +12,7 @@ import logging
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from app.modules.boss.protocol import (
     DETAIL_URL,
@@ -237,6 +237,7 @@ class BossDriver:
         params: dict[str, Any] | None = None,
         data: dict[str, Any] | None = None,
         referer: str = WEB_GEEK_JOB_URL,
+        throttle_profile: Literal["default", "detail"] = "default",
     ) -> dict[str, Any]:
         ensure_read_only_url(url)
         # 1. 发请求前先检查本地风控锁（fail-closed）
@@ -300,7 +301,7 @@ class BossDriver:
 
             return result
 
-        return await self.throttle.run(_execute)
+        return await self.throttle.run(_execute, profile=throttle_profile)
 
     # 调用只读职位搜索接口（POST + form-urlencoded，与真机网页行为一致）
     async def search_jobs_page(self, form_data: dict[str, Any]) -> dict[str, Any]:
@@ -311,22 +312,24 @@ class BossDriver:
             referer=WEB_GEEK_JOB_URL,
         )
 
-    # 调用只读职位详情接口（按 encryptJobId 查询完整 JD）
+    # 调用只读职位详情接口（按 encryptJobId 查询完整 JD，使用详情慢节流）
     async def fetch_job_detail(self, encrypt_job_id: str) -> dict[str, Any]:
         return await self.fetch_read_json(
             "GET",
             DETAIL_URL,
             params={"encryptJobId": encrypt_job_id},
             referer=WEB_GEEK_JOB_URL,
+            throttle_profile="detail",
         )
 
-    # 调用只读职位卡片接口（按 securityId 与可选 lid 查询 JD 卡片）
+    # 调用只读职位卡片接口（按 securityId 与可选 lid 查询 JD 卡片，使用详情慢节流）
     async def fetch_job_card(self, security_id: str, lid: str = "") -> dict[str, Any]:
         return await self.fetch_read_json(
             "GET",
             JOB_CARD_URL,
             params={"securityId": security_id, "lid": lid},
             referer=WEB_GEEK_JOB_URL,
+            throttle_profile="detail",
         )
 
     # 调用只读用户信息接口（仅在需要简要账号诊断时可选使用）

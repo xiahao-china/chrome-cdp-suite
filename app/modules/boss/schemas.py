@@ -141,6 +141,10 @@ class JobDetailRequest(BaseModel):
         description="BOSS 职位详情页链接（如 https://www.zhipin.com/job_detail/<id>.html）",
     )
     lid: str = Field(default="", description="可选列表项 lid（随 security_id 一起传入）")
+    card_only: bool = Field(
+        default=False,
+        description="仅调用列表上下文卡片接口 card.json（不回退 detail.json，大幅降低风控风险）",
+    )
 
     # 校验至少提供一个有效职位标识
     @model_validator(mode="after")

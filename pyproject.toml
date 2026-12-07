@@ -12,7 +12,11 @@ dependencies = [
     "pydantic-settings>=2.3",
     "httpx>=0.27",
     "aiosqlite>=0.20",
+    "pillow>=10.0",
 ]
+
+[tool.uv]
+link-mode = "copy"
 
 [dependency-groups]
 dev = [

@@ -295,19 +295,13 @@ class TunnelEngine:
 
     # 清理失效连接状态与 Patchright driver；绝不调用 browser.close() 以免关闭用户 Chrome
     async def _detach_without_closing_browser(self, *, close_owned_tabs: bool) -> None:
-        ctx: Any | None = None
-        if close_owned_tabs and self._is_browser_connected():
-            with suppress(Exception):
-                contexts = getattr(self._browser, "contexts", None) or []
-                ctx = contexts[0] if contexts else None
+        if close_owned_tabs:
             with suppress(Exception):
                 await reset_cdp_download_behavior(self._browser)
-
-        for pool in self._pools.values():
-            if close_owned_tabs and ctx is not None:
-                with suppress(Exception):
-                    await pool.close_all_unlocked(ctx=ctx)
-            else:
+            with suppress(Exception):
+                await self.close_owned_tabs()
+        else:
+            for pool in self._pools.values():
                 pool.clear_state_only()
 
         self._browser = None
@@ -871,6 +865,40 @@ class TunnelEngine:
         async with pool.lock:
             ctx = await self.get_default_context() if self.connected else None
             return await pool.close_all_unlocked(ctx=ctx)
+
+    # 幂等关闭指定或全部命名空间下由本隧道开启的自建标签页（绝不触碰用户原有 Chrome 标签页）
+    async def close_owned_tabs(self, namespaces: list[str] | None = None) -> dict[str, int]:
+        ctx: Any | None = None
+        if self._is_browser_connected():
+            with suppress(Exception):
+                contexts = getattr(self._browser, "contexts", None) or []
+                ctx = contexts[0] if contexts else None
+
+        if namespaces is None:
+            target_items = list(self._pools.items())
+        else:
+            seen: set[str] = set()
+            target_items = []
+            for raw in namespaces:
+                key = str(raw).strip().lower()
+                if not key or key in seen or key not in self._pools:
+                    continue
+                seen.add(key)
+                target_items.append((key, self._pools[key]))
+
+        closed: dict[str, int] = {}
+        for name, pool in target_items:
+            if ctx is None:
+                pool.clear_state_only()
+                closed[name] = 0
+                continue
+            try:
+                async with asyncio.timeout(3.0):
+                    async with pool.lock:
+                        closed[name] = await pool.close_all_unlocked(ctx=ctx)
+            except Exception:
+                closed[name] = await pool.close_all_unlocked(ctx=ctx)
+        return closed
 
     # 显式复位指定命名空间的防踢熔断器
     async def reset_namespace_breaker(self, namespace: str) -> dict[str, Any]:

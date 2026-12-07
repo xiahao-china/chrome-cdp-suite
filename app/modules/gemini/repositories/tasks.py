@@ -133,6 +133,26 @@ async def mark_failed(conn, task_id: str, *, error: str) -> None:
     )
 
 
+# 将任务标记为 cancelled 并记录取消原因与结束时间
+async def mark_cancelled(
+    conn, task_id: str, *, error: str | None = "cancelled by operator"
+) -> None:
+    await conn.execute(
+        """
+        UPDATE tasks
+        SET status = 'cancelled',
+            error = :error,
+            finished_at = :finished_at
+        WHERE task_id = :task_id
+        """,
+        {
+            "task_id": task_id,
+            "error": error,
+            "finished_at": utc_now_iso(),
+        },
+    )
+
+
 # 启动恢复用：按创建时间升序返回指定状态的 task_id 列表
 async def list_by_status(conn, status: str) -> list[str]:
     cur = await conn.execute(

@@ -17,7 +17,7 @@ from pathlib import Path
 
 import aiosqlite
 
-from app.modules.gemini.ddl import CREATE_STATEMENTS
+from app.modules.gemini.ddl import CREATE_INDEXES_SQL, CREATE_STATEMENTS, TASKS_TABLE_SQL
 
 # 启动连接时统一应用的 SQLite 性能与一致性配置
 PRAGMAS: list[str] = [
@@ -77,6 +77,31 @@ async def init_db(path: str) -> Database:
         ):
             if col_name not in cols:
                 await conn.execute(f"ALTER TABLE tasks ADD COLUMN {col_name} {col_type};")
+        # 若旧库 tasks 表 CHECK 约束尚未包含 cancelled，则无损重建表结构并恢复索引
+        ddl_cur = await conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'tasks';"
+        )
+        ddl_row = await ddl_cur.fetchone()
+        tasks_ddl = (ddl_row["sql"] or "") if ddl_row else ""
+        if tasks_ddl and "'cancelled'" not in tasks_ddl:
+            await conn.commit()
+            await conn.execute("PRAGMA foreign_keys = OFF;")
+            await conn.execute("DROP TABLE IF EXISTS tasks_migrating;")
+            await conn.execute(TASKS_TABLE_SQL.format(table_name="tasks_migrating"))
+            col_list = (
+                "id, task_id, thread_id, status, model_tier, mode, chat_mode, "
+                "prompt, attachments, download_dir, result_body, downloaded_files, "
+                "error, input_chars, output_chars, created_at, started_at, finished_at"
+            )
+            await conn.execute(
+                f"INSERT INTO tasks_migrating ({col_list}) SELECT {col_list} FROM tasks;"
+            )
+            await conn.execute("DROP TABLE tasks;")
+            await conn.execute("ALTER TABLE tasks_migrating RENAME TO tasks;")
+            for idx_stmt in CREATE_INDEXES_SQL:
+                await conn.execute(idx_stmt)
+            await conn.commit()
+            await conn.execute("PRAGMA foreign_keys = ON;")
         await conn.commit()
     except Exception:
         await conn.close()

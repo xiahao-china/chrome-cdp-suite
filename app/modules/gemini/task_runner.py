@@ -11,10 +11,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from contextlib import suppress
 from pathlib import Path
 from uuid import uuid4
 
-from app.modules.gemini.driver import DomError, GeminiDriver
+from app.modules.gemini.driver import DomError, GeminiDriver, TaskCancelledError
 from app.modules.gemini.repositories import dom_events as dom_events_repo
 from app.modules.gemini.repositories import sessions as sessions_repo
 from app.modules.gemini.repositories import tasks as tasks_repo
@@ -40,6 +41,15 @@ class TaskRunner:
         self.settings = settings
         self._driver_factory = driver_factory
         self._workers: list[asyncio.Task] = []
+        self._cancel_events: dict[str, asyncio.Event] = {}
+
+    # 触发指定任务的取消事件，使正在运行的 wait_until_done 立即退出
+    def cancel_task(self, task_id: str) -> bool:
+        ev = self._cancel_events.get(task_id)
+        if ev is not None:
+            ev.set()
+            return True
+        return False
 
     # 启动恢复：将残留 running 标为 interrupted，并把 queued 任务按创建时间重新入队
     async def recover(self) -> None:
@@ -93,9 +103,11 @@ class TaskRunner:
     # 执行单条任务：准备会话 -> 获取页锁 -> 驱动页面发问并轮询 -> 提取结果与文件 -> 落库
     async def _execute(self, task_id: str) -> None:
         task = await tasks_repo.get(self.db.conn, task_id)
-        if task is None:
+        if task is None or task.get("status") == "cancelled":
             return
 
+        cancel_ev = asyncio.Event()
+        self._cancel_events[task_id] = cancel_ev
         has_initial_thread = task["thread_id"] is not None
         thread_id = task["thread_id"] or uuid4().hex
         model_tier = task["model_tier"] or getattr(self.settings, "default_model_tier", None)
@@ -117,6 +129,7 @@ class TaskRunner:
                     await tasks_repo.mark_failed(
                         conn, task_id, error=f"会话已关闭，无法继续执行: {thread_id}"
                     )
+                self._cancel_events.pop(task_id, None)
                 return
 
         active_page = None
@@ -124,6 +137,9 @@ class TaskRunner:
             # 先拿到标签页独占锁再标 running，确保同会话任务严格串行
             async with self.browser.acquire_page(thread_id) as page:
                 active_page = page
+                latest_task = await tasks_repo.get(self.db.conn, task_id)
+                if latest_task is None or latest_task.get("status") == "cancelled":
+                    return
                 # 持锁后再读取最新 sessions 记录，确保前序同会话任务回填的 URL 已可见
                 session = await sessions_repo.get(self.db.conn, thread_id)
                 if session is not None and not session.get("is_open", 1):
@@ -164,26 +180,37 @@ class TaskRunner:
                 if task.get("attachments"):
                     att_paths = json.loads(task["attachments"])
                     if att_paths:
+                        if hasattr(driver, "list_attachments") and hasattr(
+                            driver, "clear_attachments"
+                        ):
+                            with suppress(Exception):
+                                if await driver.list_attachments():
+                                    await driver.clear_attachments()
                         await driver.upload_attachments(att_paths)
 
-                # 记录发问前的回复数，作为等待新一轮模型输出完成的下限基准
+                # 记录发问前的回复数与上下文快照，支持长对话虚拟滚动识别、停滞超时与取消
                 before_progress = await driver.poll_progress()
                 await driver.send_prompt(task["prompt"])
 
                 poll_interval = float(getattr(self.settings, "poll_interval", 2.0))
                 base_timeout = float(getattr(self.settings, "task_timeout", 600.0))
+                is_task_mode = task.get("chat_mode") == "task"
                 timeout = (
                     max(
                         base_timeout,
                         float(getattr(self.settings, "task_mode_timeout", 1800.0)),
                     )
-                    if task.get("chat_mode") == "task"
+                    if is_task_mode
                     else base_timeout
                 )
+                no_resp_timeout = min(timeout, 120.0 if is_task_mode else 60.0)
                 await driver.wait_until_done(
                     poll_interval,
                     timeout,
                     min_response_count=before_progress.response_count + 1,
+                    before_progress=before_progress,
+                    cancel_event=cancel_ev,
+                    no_response_timeout=no_resp_timeout,
                 )
 
                 if task["mode"] == "code":
@@ -227,6 +254,12 @@ class TaskRunner:
                         downloaded_files=downloaded_files,
                     )
                     await sessions_repo.touch(conn, thread_id)
+        except TaskCancelledError as exc:
+            async with self.db.write_tx() as conn:
+                cur_url = str(getattr(active_page, "url", "") or "")
+                if cur_url.startswith("https://gemini.google.com/app/"):
+                    await sessions_repo.update_url(conn, thread_id=thread_id, url=cur_url)
+                await tasks_repo.mark_cancelled(conn, task_id, error=str(exc))
         except DomError as exc:
             async with self.db.write_tx() as conn:
                 cur_url = str(getattr(active_page, "url", "") or "")
@@ -247,3 +280,5 @@ class TaskRunner:
                 if cur_url.startswith("https://gemini.google.com/app/"):
                     await sessions_repo.update_url(conn, thread_id=thread_id, url=cur_url)
                 await tasks_repo.mark_failed(conn, task_id, error=f"{type(exc).__name__}: {exc}")
+        finally:
+            self._cancel_events.pop(task_id, None)

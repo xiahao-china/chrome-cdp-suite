@@ -16,6 +16,7 @@ from app.schemas.tunnel import (
     PageEvalRequest,
     PageFetchRequest,
     PageInteractRequest,
+    TabCleanupRequest,
     TabEnsureRequest,
     TabRefreshRequest,
     TabReleaseRequest,
@@ -108,6 +109,19 @@ class TunnelService:
             )
         except Exception as exc:
             self._handle_error(exc, namespace=req.namespace)
+            raise
+
+    # 批量清理指定或全部命名空间的自建标签页
+    async def cleanup_tabs(self, req: TabCleanupRequest) -> dict[str, Any]:
+        try:
+            closed = await self.engine.close_owned_tabs(req.namespaces)
+            return {
+                "ok": True,
+                "closed": closed,
+                "closed_tabs": sum(closed.values()),
+            }
+        except Exception as exc:
+            self._handle_error(exc)
             raise
 
     # 在指定命名空间+页签执行 JS 表达式

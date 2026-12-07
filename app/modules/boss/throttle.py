@@ -10,17 +10,19 @@ import asyncio
 import random
 import time
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import Any, Literal
 
 
 # 管理单并发串行执行、随机请求间隔与连续请求分段冷却
 class RequestThrottle:
-    # 初始化间隔范围、分段冷却阈值与可注入的时钟/休眠/随机函数（便于离线单测）
+    # 初始化间隔范围、详情独立慢间隔、分段冷却阈值与可注入的时钟/休眠/随机函数（便于离线单测）
     def __init__(
         self,
         *,
         delay_min: float = 3.5,
         delay_max: float = 6.5,
+        detail_delay_min: float = 8.0,
+        detail_delay_max: float = 14.0,
         batch_min_count: int = 10,
         batch_max_count: int = 12,
         cooldown_min_sec: float = 15.0,
@@ -32,6 +34,8 @@ class RequestThrottle:
     ) -> None:
         self.delay_min = max(0.0, delay_min)
         self.delay_max = max(self.delay_min, delay_max)
+        self.detail_delay_min = max(0.0, detail_delay_min)
+        self.detail_delay_max = max(self.detail_delay_min, detail_delay_max)
         self.batch_min_count = max(1, batch_min_count)
         self.batch_max_count = max(self.batch_min_count, batch_max_count)
         self.cooldown_min_sec = max(0.0, cooldown_min_sec)
@@ -56,16 +60,23 @@ class RequestThrottle:
         return self._lock
 
     # 在单并发锁内执行带限速与分段冷却保护的异步操作
-    async def run(self, action: Callable[[], Awaitable[Any]]) -> Any:
+    async def run(
+        self,
+        action: Callable[[], Awaitable[Any]],
+        *,
+        profile: Literal["default", "detail"] = "default",
+    ) -> Any:
         async with self._lock:
-            await self._wait_before_request()
+            await self._wait_before_request(profile=profile)
             try:
                 return await action()
             finally:
                 self._mark_completed()
 
-    # 请求前计算所需等待时长：优先检查分段冷却，再保证基础随机间隔
-    async def _wait_before_request(self) -> None:
+    # 请求前计算所需等待时长：优先检查分段冷却，再按 profile（列表/详情）保证随机慢间隔
+    async def _wait_before_request(
+        self, *, profile: Literal["default", "detail"] = "default"
+    ) -> None:
         if self._total_requests == 0:
             return
 
@@ -87,8 +98,11 @@ class RequestThrottle:
             self._next_batch_limit = self._randint(self.batch_min_count, self.batch_max_count)
             return
 
-        # 常规读请求保持 3.5–6.5s 随机慢节奏间隔
-        target_delay = self._uniform(self.delay_min, self.delay_max)
+        if profile == "detail":
+            dmin, dmax = self.detail_delay_min, self.detail_delay_max
+        else:
+            dmin, dmax = self.delay_min, self.delay_max
+        target_delay = self._uniform(dmin, dmax)
         wait_sec = max(0.0, target_delay - elapsed)
         if wait_sec > 0:
             await self._sleep(wait_sec)

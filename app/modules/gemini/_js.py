@@ -78,7 +78,7 @@ CLICK_FIRST_JS = """
 }
 """
 
-# 轮询最新回复的生成进度：停止按钮、任务态状态栏、文本长度、代码块与产物数量
+# 轮询最新回复的生成进度：停止按钮、任务态状态栏、文本哈希、末轮锚点、代码块与产物数量
 POLL_PROGRESS_JS = """
 (selectors) => {
   const queryFirst = (list) => {
@@ -88,11 +88,34 @@ POLL_PROGRESS_JS = """
     }
     return null;
   };
+  const fnv1a = (str) => {
+    let h = 0x811c9dc5;
+    for (let i = 0; i < str.length; i++) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 0x01000193);
+    }
+    return (h >>> 0).toString(16).padStart(8, '0');
+  };
   const stopBtn = queryFirst(selectors.stop_button);
   const replySel = (selectors.reply_blocks || ['model-response']).join(', ');
   const responses = replySel ? Array.from(document.querySelectorAll(replySel)) : [];
   const latest = responses.length ? responses[responses.length - 1] : null;
   const text = latest ? (latest.innerText || '') : '';
+  const userSel = (selectors.user_queries || ['user-query']).join(', ');
+  const users = userSel ? Array.from(document.querySelectorAll(userSel)) : [];
+  const lastUser = users.length ? users[users.length - 1] : null;
+  const lastUserText = lastUser ? (lastUser.innerText || '') : '';
+  const hasResponseAfterLastUser = !!(
+    lastUser
+    && latest
+    && (lastUser.compareDocumentPosition(latest) & Node.DOCUMENT_POSITION_FOLLOWING)
+  );
+  const turnParent = latest ? latest.closest('[data-turn-id]') : null;
+  const lastResponseId = latest
+    ? (latest.getAttribute('id')
+       || (turnParent && turnParent.getAttribute('data-turn-id'))
+       || '')
+    : '';
   const codeSel = (selectors.code_block || ['code-block']).join(', ');
   const codeBlockCount = latest && codeSel ? latest.querySelectorAll(codeSel).length : 0;
   const genFileSel = (selectors.generated_file || ['generated-file']).join(', ');
@@ -112,7 +135,11 @@ POLL_PROGRESS_JS = """
     codeBlockCount,
     generatedFileCount,
     textLen: text.length,
-    tail: text.slice(-240)
+    tail: text.slice(-240),
+    textHash: fnv1a(text),
+    lastResponseId,
+    lastUserQueryTail: lastUserText.slice(-120),
+    hasResponseAfterLastUser
   };
 }
 """
@@ -426,6 +453,30 @@ ATTACHMENTS_STATE_JS = """
     return { name, isImage, loading: isLoading };
   });
   return previews;
+}
+"""
+
+# 清理输入框上方残留的附件预览卡片（逐个点击删除/移除按钮）
+CLEAR_ATTACHMENTS_JS = """
+() => {
+  let clicked = 0;
+  const btnSel = [
+    'button[aria-label*="移除"]',
+    'button[aria-label*="删除"]',
+    'button[aria-label*="Remove"]',
+    'button[aria-label*="Delete"]',
+    '[data-test-id*="remove"]',
+    'button'
+  ].join(', ');
+  const previews = Array.from(document.querySelectorAll('uploader-file-preview'));
+  for (const card of previews) {
+    const btn = card.querySelector(btnSel);
+    if (btn) {
+      btn.click();
+      clicked += 1;
+    }
+  }
+  return clicked;
 }
 """
 

@@ -33,6 +33,11 @@ class TabRefreshRequest(BaseModel):
     reset_breaker: bool = False
 
 
+# 批量清理指定或全部命名空间自建标签页的请求体（退出兜底使用）
+class TabCleanupRequest(BaseModel):
+    namespaces: list[str] | None = None
+
+
 # 在指定命名空间+页签执行 JS 表达式/异步函数的请求体
 class PageEvalRequest(BaseModel):
     namespace: str = Field(default="default", min_length=1, max_length=64)

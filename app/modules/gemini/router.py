@@ -110,6 +110,15 @@ async def gemini_get_task_result(task_id: str, request: Request) -> TaskResultRe
     return await _require_task_service(request).get_result(task_id)
 
 
+@router.post(
+    "/tasks/{task_id}/cancel",
+    response_model=TaskStatusItem,
+    dependencies=[Depends(verify_token)],
+)
+async def gemini_cancel_task(task_id: str, request: Request) -> TaskStatusItem:
+    return await _require_task_service(request).cancel(task_id)
+
+
 @router.get(
     "/sessions",
     response_model=SessionActionResponse,

@@ -89,6 +89,8 @@ class Settings(BaseSettings):
     boss_home_url: str = Field(default="https://www.zhipin.com/")
     boss_pace_min: float = Field(default=3.5, ge=0.0)
     boss_pace_max: float = Field(default=6.5, ge=0.0)
+    boss_detail_pace_min: float = Field(default=8.0, ge=0.0)
+    boss_detail_pace_max: float = Field(default=14.0, ge=0.0)
     boss_cooldown_min_reqs: int = Field(default=10, ge=0)
     boss_cooldown_max_reqs: int = Field(default=12, ge=0)
     boss_cooldown_min_s: float = Field(default=15.0, ge=0.0)

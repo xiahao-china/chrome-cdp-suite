@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from contextlib import suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Literal
@@ -45,6 +46,11 @@ _IMAGE_EXTENSIONS = {
 }
 
 
+# 手动取消正在等待的 Gemini 任务时抛出的控制异常
+class TaskCancelledError(RuntimeError):
+    pass
+
+
 # 选择器失效、未登录、上传失败或提取失败等网页侧结构化异常
 class DomError(RuntimeError):
     # 记录事件类型、失效选择器键与详情摘要，供上层写入 dom_events 诊断表
@@ -74,6 +80,10 @@ class Progress:
     text_len: int
     tail: str
     generated_file_count: int = 0
+    text_hash: str = ""
+    last_response_id: str = ""
+    last_user_query_tail: str = ""
+    has_response_after_last_user: bool | None = None
 
 
 # 任务模式生成的可下载产物文件信息
@@ -440,11 +450,25 @@ class GeminiDriver:
         ]
 
     # 上传图片、文档或压缩包附件，实时检测页面错误提示并轮询等待上传进度完成
+    # 清理输入框上方残留或上传卡住的附件预览卡片；若卡死无法移除则刷新页面兜底
+    async def clear_attachments(self) -> int:
+        clicked = 0
+        with suppress(Exception):
+            clicked = int(await self.page.evaluate(_js.CLEAR_ATTACHMENTS_JS) or 0)
+        await asyncio.sleep(0.3)
+        remaining: list[AttachmentInfo] = []
+        with suppress(Exception):
+            remaining = await self.list_attachments()
+        if any(att.loading for att in remaining) and hasattr(self.page, "reload"):
+            with suppress(Exception):
+                await self.page.reload(wait_until="domcontentloaded", timeout=15000)
+        return clicked
+
     async def upload_attachments(
         self,
         paths: list[str | Path] | str | Path,
         kind: Literal["auto", "image", "document", "archive"] = "auto",
-        timeout: float = 30.0,
+        timeout: float | None = None,
     ) -> list[AttachmentInfo]:
         if isinstance(paths, (str, Path)):
             path_list = [Path(paths)]
@@ -458,6 +482,12 @@ class GeminiDriver:
             if not p.is_file():
                 raise FileNotFoundError(f"待上传附件不存在: {p}")
             resolved.append(p.resolve())
+
+        if timeout is None:
+            total_mb = sum(p.stat().st_size for p in resolved) / (1024 * 1024)
+            eff_timeout = min(180.0, max(30.0, 30.0 + total_mb * 10.0))
+        else:
+            eff_timeout = float(timeout)
 
         before = await self.list_attachments()
         expected_total = len(before) + len(resolved)
@@ -508,34 +538,43 @@ class GeminiDriver:
 
         await self._close_overlay_if_any()
 
-        # 轮询等待全部预览卡片出现且脱离 loading，同时监测页面报错弹窗
-        deadline = time.monotonic() + timeout
-        while True:
-            upload_error = await self.page.evaluate(_js.CHECK_UPLOAD_ERROR_JS)
-            if upload_error:
-                raise DomError("upload_failed", "attachment_preview", str(upload_error))
-            current = await self.list_attachments()
-            if len(current) >= expected_total and all(not a.loading for a in current):
-                return current
-            if time.monotonic() >= deadline:
-                raise TimeoutError(
-                    f"等待附件上传完成超时（>{timeout}s）："
-                    f"期望 {expected_total} 个，当前 {len(current)} 个"
-                )
-            await asyncio.sleep(0.4)
+        # 轮询等待全部预览卡片出现且脱离 loading，同时监测页面报错弹窗并在异常时清理残留
+        deadline = time.monotonic() + eff_timeout
+        try:
+            while True:
+                upload_error = await self.page.evaluate(_js.CHECK_UPLOAD_ERROR_JS)
+                if upload_error:
+                    raise DomError("upload_failed", "attachment_preview", str(upload_error))
+                current = await self.list_attachments()
+                if len(current) >= expected_total and all(not a.loading for a in current):
+                    return current
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        f"等待附件上传完成超时（>{eff_timeout:.1f}s）："
+                        f"期望 {expected_total} 个，当前 {len(current)} 个"
+                    )
+                await asyncio.sleep(0.4)
+        except (TimeoutError, DomError):
+            with suppress(Exception):
+                await self.clear_attachments()
+            raise
 
     # 上传单个图片附件的便捷包装
-    async def upload_image(self, path: str | Path, timeout: float = 30.0) -> list[AttachmentInfo]:
+    async def upload_image(
+        self, path: str | Path, timeout: float | None = None
+    ) -> list[AttachmentInfo]:
         return await self.upload_attachments(path, kind="image", timeout=timeout)
 
     # 上传单个文档/代码/文本附件的便捷包装
     async def upload_document(
-        self, path: str | Path, timeout: float = 30.0
+        self, path: str | Path, timeout: float | None = None
     ) -> list[AttachmentInfo]:
         return await self.upload_attachments(path, kind="document", timeout=timeout)
 
     # 上传单个压缩包附件（如 .zip）的便捷包装
-    async def upload_archive(self, path: str | Path, timeout: float = 30.0) -> list[AttachmentInfo]:
+    async def upload_archive(
+        self, path: str | Path, timeout: float | None = None
+    ) -> list[AttachmentInfo]:
         return await self.upload_attachments(path, kind="archive", timeout=timeout)
 
     # 以兼容 TrustedHTML 的方式向富文本输入框写入 prompt（仅填充不发送）
@@ -561,6 +600,7 @@ class GeminiDriver:
     # 增量拉取当前最新回复的生成进度，避免在轮询阶段读取全量正文
     async def poll_progress(self) -> Progress:
         data = await self.page.evaluate(_js.POLL_PROGRESS_JS, SELECTORS)
+        raw_after = data.get("hasResponseAfterLastUser")
         return Progress(
             is_generating=bool(data.get("isGenerating")),
             response_count=int(data.get("responseCount") or 0),
@@ -568,15 +608,61 @@ class GeminiDriver:
             text_len=int(data.get("textLen") or 0),
             tail=str(data.get("tail") or ""),
             generated_file_count=int(data.get("generatedFileCount") or 0),
+            text_hash=str(data.get("textHash") or ""),
+            last_response_id=str(data.get("lastResponseId") or ""),
+            last_user_query_tail=str(data.get("lastUserQueryTail") or ""),
+            has_response_after_last_user=bool(raw_after) if raw_after is not None else None,
         )
 
-    # 轮询等待直到停止按钮消失且输出连续多轮稳定，防止假完成竞态；超时抛 TimeoutError
+    # 判断长对话虚拟滚动或普通场景下本轮新回复是否已出现
+    @staticmethod
+    def _has_new_response(
+        progress: Progress,
+        *,
+        min_response_count: int,
+        before_progress: Progress | None,
+        ever_generating: bool,
+    ) -> bool:
+        if min_response_count > 0 and progress.response_count >= min_response_count:
+            return True
+        if min_response_count <= 0 and before_progress is None:
+            return True
+        if ever_generating and progress.has_response_after_last_user is not False:
+            return True
+        if before_progress is None:
+            return False
+        if progress.has_response_after_last_user is False:
+            return False
+        if (
+            progress.last_response_id
+            and progress.last_response_id != before_progress.last_response_id
+        ):
+            return True
+        if progress.text_hash and progress.text_hash != before_progress.text_hash:
+            return True
+        if not progress.text_hash and (
+            progress.tail != before_progress.tail or progress.text_len != before_progress.text_len
+        ):
+            return True
+        if (
+            progress.last_user_query_tail
+            and progress.last_user_query_tail != before_progress.last_user_query_tail
+            and progress.has_response_after_last_user is True
+        ):
+            return True
+        return False
+
+    # 轮询等待直到停止按钮消失且输出连续多轮稳定；支持虚拟滚动签名变化、停滞超时与即时取消
     async def wait_until_done(
         self,
         poll_interval: float,
         timeout: float,
         min_response_count: int = 0,
         stable_polls: int | None = None,
+        *,
+        before_progress: Progress | None = None,
+        cancel_event: asyncio.Event | None = None,
+        no_response_timeout: float | None = None,
     ) -> Progress:
         # 真实页面默认要求连续 2 次签名一致才判完成，避免流式停顿瞬间误判
         required_stable = (
@@ -584,12 +670,28 @@ class GeminiDriver:
             if stable_polls is not None
             else (2 if hasattr(self.page, "locator") else 1)
         )
-        deadline = time.monotonic() + timeout
+        started_at = time.monotonic()
+        deadline = started_at + timeout
         stable_count = 0
-        last_signature: tuple[int, int, int, int] | None = None
+        last_signature: tuple[int, int, int, int, str] | None = None
+        ever_generating = False
 
         while True:
+            if cancel_event is not None and cancel_event.is_set():
+                with suppress(Exception):
+                    await self.page.evaluate(_js.CLICK_FIRST_JS, SELECTORS["stop_button"])
+                raise TaskCancelledError("任务已被手动取消")
+
             progress = await self.poll_progress()
+            if progress.is_generating:
+                ever_generating = True
+
+            new_response_seen = self._has_new_response(
+                progress,
+                min_response_count=min_response_count,
+                before_progress=before_progress,
+                ever_generating=ever_generating,
+            )
             has_content = (
                 progress.text_len > 0
                 or progress.code_block_count > 0
@@ -597,7 +699,7 @@ class GeminiDriver:
             )
             ready = (
                 not progress.is_generating
-                and progress.response_count >= min_response_count
+                and new_response_seen
                 and (has_content or required_stable == 1)
             )
             if ready:
@@ -606,6 +708,7 @@ class GeminiDriver:
                     progress.text_len,
                     progress.code_block_count,
                     progress.generated_file_count,
+                    progress.text_hash or progress.tail,
                 )
                 if last_signature == sig:
                     stable_count += 1
@@ -618,10 +721,32 @@ class GeminiDriver:
                 stable_count = 0
                 last_signature = None
 
-            remaining = deadline - time.monotonic()
+            now = time.monotonic()
+            if (
+                no_response_timeout is not None
+                and not ever_generating
+                and not new_response_seen
+                and (now - started_at) >= no_response_timeout
+            ):
+                raise TimeoutError(
+                    f"Gemini 持续无响应停滞超时（>{no_response_timeout:.0f}s 未检测到生成信号）"
+                )
+
+            remaining = deadline - now
             if remaining <= 0:
                 raise TimeoutError(f"等待 Gemini 回复超时（>{timeout}s）")
-            await asyncio.sleep(min(poll_interval, remaining))
+            sleep_s = min(poll_interval, remaining)
+            if cancel_event is None:
+                await asyncio.sleep(sleep_s)
+            else:
+                try:
+                    await asyncio.wait_for(cancel_event.wait(), timeout=sleep_s)
+                except TimeoutError:
+                    pass
+                if cancel_event.is_set():
+                    with suppress(Exception):
+                        await self.page.evaluate(_js.CLICK_FIRST_JS, SELECTORS["stop_button"])
+                    raise TaskCancelledError("任务已被手动取消")
 
     # 提取最新一轮回复中的全部代码块列表 [{idx, lang, code}]
     async def extract_code(self) -> list[dict]:

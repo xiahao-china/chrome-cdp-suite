@@ -110,7 +110,7 @@ async def test_suite_hub_lifespan_routes_and_21_mcp_tools(
     async with app.router.lifespan_context(app):
         tools = await app.state.mcp.list_tools()
         assert {t.name for t in tools} == set(SUITE_TOOL_NAMES)
-        assert len(SUITE_TOOL_NAMES) == 21
+        assert len(SUITE_TOOL_NAMES) == 22
 
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://127.0.0.1:19100") as client:
