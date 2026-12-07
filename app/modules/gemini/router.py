@@ -167,7 +167,14 @@ async def gemini_cleanup_sessions(request: Request) -> SessionActionResponse:
 )
 async def gemini_get_session_history(thread_id: str, request: Request) -> SessionActionResponse:
     data = await _require_session_service(request).get_history(thread_id)
-    return SessionActionResponse(action="history", ok=True, thread_id=thread_id, turns=data)
+    return SessionActionResponse(
+        action="history",
+        ok=True,
+        thread_id=data["thread_id"],
+        url=data.get("url"),
+        topic=data.get("topic"),
+        turns=data["turns"],
+    )
 
 
 @router.delete(
@@ -176,4 +183,4 @@ async def gemini_get_session_history(thread_id: str, request: Request) -> Sessio
     dependencies=[Depends(verify_token)],
 )
 async def gemini_close_session(thread_id: str, request: Request) -> SessionActionResponse:
-    return await _require_session_service(request).close_session(thread_id)
+    return await _require_session_service(request).close(thread_id)

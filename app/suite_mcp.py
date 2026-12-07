@@ -186,7 +186,14 @@ def build_suite_mcp(services: SuiteMcpServices | None = None) -> MCPServer:
                 info = await sess_svc.create(
                     SessionCreateRequest(topic=topic, model_tier=model_tier)
                 )
-                return SessionActionResponse(action="create", ok=True, session=info).model_dump()
+                return SessionActionResponse(
+                    action="create",
+                    ok=True,
+                    thread_id=info.thread_id,
+                    url=info.url,
+                    topic=info.topic,
+                    reused=info.reused,
+                ).model_dump()
             if action == "list":
                 data = await sess_svc.list_sessions(
                     include_closed=include_closed, include_web=include_web, limit=limit
@@ -203,18 +210,30 @@ def build_suite_mcp(services: SuiteMcpServices | None = None) -> MCPServer:
                 info = await sess_svc.attach(
                     SessionAttachRequest(target=target, topic=topic, model_tier=model_tier)
                 )
-                return SessionActionResponse(action="attach", ok=True, session=info).model_dump()
+                return SessionActionResponse(
+                    action="attach",
+                    ok=True,
+                    thread_id=info.thread_id,
+                    url=info.url,
+                    topic=info.topic,
+                    reused=info.reused,
+                ).model_dump()
             if action == "history":
                 if not thread_id:
                     raise ValueError("action='history' 时必须传 thread_id")
-                history = await sess_svc.get_history(thread_id)
+                data = await sess_svc.get_history(thread_id)
                 return SessionActionResponse(
-                    action="history", ok=True, thread_id=thread_id, turns=history
+                    action="history",
+                    ok=True,
+                    thread_id=data["thread_id"],
+                    url=data.get("url"),
+                    topic=data.get("topic"),
+                    turns=data["turns"],
                 ).model_dump()
             if action == "close":
                 if not thread_id:
                     raise ValueError("action='close' 时必须传 thread_id")
-                res = await sess_svc.close_session(thread_id)
+                res = await sess_svc.close(thread_id)
                 return res.model_dump()
             if action == "cleanup":
                 res = await sess_svc.cleanup_idle(settings.idle_session_minutes)

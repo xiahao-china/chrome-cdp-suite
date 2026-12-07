@@ -215,3 +215,85 @@ def test_ensure_persistent_tunnel_reuses_live_tunnel(
     )
     assert inst is not None and inst.pid == 8888
     assert "零二次 Chrome 弹窗" in capsys.readouterr().out
+
+
+# 验证 Gemini 会话历史读取与关闭在 REST 路由与 MCP 工具中解包一致
+async def test_gemini_session_history_and_close_contract(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from app.modules.gemini.schemas import SessionActionResponse, SessionInfo
+
+    monkeypatch.setattr(settings, "api_token", None)
+    monkeypatch.setattr(settings, "data_dir", str(tmp_path / "data"))
+    monkeypatch.setattr(settings, "gemini_db_path", str(tmp_path / "data" / "gemini.db"))
+
+    app = create_suite_app(enable_services=False)
+    sample_info = SessionInfo(
+        thread_id="t-1",
+        url="https://gemini.google.com/app/t-1",
+        topic="demo",
+        reused=False,
+    )
+    stub_sess_svc = SimpleNamespace(
+        create=lambda _req: _async_return(sample_info),
+        attach=lambda _req: _async_return(sample_info),
+        list_sessions=lambda **_k: _async_return({"sessions": [], "web_conversations": []}),
+        get_history=lambda tid: _async_return(
+            {
+                "thread_id": tid,
+                "url": "https://gemini.google.com/app/t-1",
+                "topic": "demo",
+                "turns": [{"index": 0, "role": "user", "text": "hi", "code_blocks": []}],
+            }
+        ),
+        close=lambda tid: _async_return(
+            SessionActionResponse(action="close", ok=True, thread_id=tid)
+        ),
+        cleanup_idle=lambda _m: _async_return(
+            SessionActionResponse(action="cleanup", ok=True, cleaned=0)
+        ),
+    )
+    app.state.gemini_session_service = stub_sess_svc
+    app.state.mcp_services.gemini_session = stub_sess_svc
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://127.0.0.1:19100") as client:
+        hist = await client.get("/api/v1/gemini/sessions/t-1/history")
+        assert hist.status_code == 200
+        hdata = hist.json()
+        assert hdata["turns"][0]["text"] == "hi"
+        assert hdata["url"] == "https://gemini.google.com/app/t-1"
+
+        closed = await client.delete("/api/v1/gemini/sessions/t-1")
+        assert closed.status_code == 200
+        assert closed.json()["ok"] is True
+
+    def _payload(res: Any) -> dict[str, Any]:
+        if hasattr(res, "structuredContent") and res.structuredContent is not None:
+            return dict(res.structuredContent)
+        if isinstance(res, tuple) and len(res) == 2 and isinstance(res[1], dict):
+            return res[1]
+        return json.loads(res.content[0].text)
+
+    res_create = _payload(
+        await app.state.mcp.call_tool("gemini_manage_session", {"action": "create"})
+    )
+    res_hist = _payload(
+        await app.state.mcp.call_tool(
+            "gemini_manage_session", {"action": "history", "thread_id": "t-1"}
+        )
+    )
+    res_close = _payload(
+        await app.state.mcp.call_tool(
+            "gemini_manage_session", {"action": "close", "thread_id": "t-1"}
+        )
+    )
+    assert res_create["thread_id"] == "t-1"
+    assert res_hist["turns"][0]["text"] == "hi"
+    assert res_close["ok"] is True
+
+
+async def _async_return(value: Any) -> Any:
+    return value
