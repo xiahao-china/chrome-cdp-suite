@@ -38,22 +38,26 @@ class NamespacePool:
     log_buffer: RingLogBuffer | None = None
     monotonic_fn: Callable[[], float] = time.monotonic
 
+    # 并发控制与标签页池（OrderedDict 按最近使用顺序维护，便于 LRU 淘汰）
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     tabs: OrderedDict[str, TabEntry] = field(default_factory=OrderedDict)
     idle_pool: deque[Any] = field(default_factory=deque)
     refresh_count: int = 0
 
+    # 防踢循环熔断器状态（记录滑动时间窗口内页面被风控踢回空白页/强关的次数）
     unexpected_kick_timestamps: deque[float] = field(default_factory=deque)
     unexpected_kick_count: int = 0
     kick_breaker_tripped: bool = False
     last_kick_reason: str | None = None
     last_kick_url: str | None = None
 
+    # 清理超出滑动统计窗口（kick_window_seconds）的历史异常记录
     def _prune_kick_window(self, now: float) -> None:
         cutoff = now - self.policy.kick_window_seconds
         while self.unexpected_kick_timestamps and self.unexpected_kick_timestamps[0] < cutoff:
             self.unexpected_kick_timestamps.popleft()
 
+    # 记录一次非预期踢出事件；若窗口内次数达到阈值则触发熔断并返回 True
     def _record_unexpected_kick(self, *, reason: str, observed_url: str | None) -> bool:
         now = self.monotonic_fn()
         self._prune_kick_window(now)
@@ -74,12 +78,14 @@ class NamespacePool:
             return True
         return False
 
+    # 手动重置防踢熔断器状态（由调试接口 /debug/reset-breaker 调用）
     def reset_kick_breaker(self) -> None:
         self.unexpected_kick_timestamps.clear()
         self.kick_breaker_tripped = False
         self.last_kick_reason = None
         self.last_kick_url = None
 
+    # 抛出防踢熔断异常，阻止继续盲目重开标签页加剧风控
     def _raise_kick_breaker(self) -> None:
         raise WorkerKickLoopError(
             f"命名空间 {self.policy.name} 的 Worker 页在短时间内连续被踢回空白页或非预期关闭，"
@@ -89,13 +95,16 @@ class NamespacePool:
             last_url=self.last_kick_url,
         )
 
+    # 判断标签页是否达到自然换血条件（请求数超限或存活时长超限）
     def _needs_natural_refresh(self, entry: TabEntry, now: float) -> tuple[bool, str]:
         return needs_natural_refresh(self.policy, entry, now)
 
+    # 对已有标签页健康状态分类：ready / refresh_needed / kicked_blank / closed_unexpectedly
     def _classify_entry(self, entry: TabEntry, now: float) -> str:
         return classify_entry(self.policy, entry, now)
 
-    # 确保指定 session_key 拥有可用自建标签页；需在持有 self.lock 时调用
+    # 确保指定 session_key 拥有可用自建标签页（需在持有 self.lock 时调用）：
+    # 返回 (TabEntry, created_or_refreshed_bool)
     async def ensure_tab_unlocked(
         self,
         ctx: Any,
@@ -110,6 +119,7 @@ class NamespacePool:
         ignore_goto_error: bool = False,
         page_factory: Callable[[Any], Any] | None = None,
     ) -> tuple[TabEntry, bool]:
+        # 1. 若已触发防踢熔断，直接拒绝开新页
         if self.policy.kick_breaker_enabled and self.kick_breaker_tripped:
             self._raise_kick_breaker()
 
@@ -118,6 +128,7 @@ class NamespacePool:
         now = self.monotonic_fn()
         existing = self.tabs.get(session_key)
 
+        # 2. 检查已有会话页签：健康且非强刷则直接复用，否则销毁并视情况计入异常踢出
         if existing is not None:
             state = self._classify_entry(existing, now)
             if not force_refresh and state == "ready":
@@ -139,9 +150,11 @@ class NamespacePool:
                 ):
                     self._raise_kick_breaker()
             else:
+                # 正常换血（超请求次数/超存活时间/手动 force_refresh）
                 await safe_close_page(existing.page, ctx=ctx)
                 self.refresh_count += 1
 
+        # 3. 优先从空闲池复用标签页；池空时按 LRU 淘汰旧页后再新建标签页并导航
         page = await pop_idle_page(self.idle_pool, target_url, self.policy.nav_timeout_ms, ctx)
         if page is None:
             await evict_lru_if_needed(self.tabs, self.policy.max_tabs, ctx)
@@ -154,6 +167,7 @@ class NamespacePool:
                         await safe_close_page(page, ctx=ctx)
                         raise
 
+        # 4. 可选等待页面关键选择器就绪，并校验新页域名未被重定向踢出
         if wait_selector and hasattr(page, "wait_for_selector"):
             with suppress(Exception):
                 await page.wait_for_selector(wait_selector, timeout=min(nav_timeout, 15000))
@@ -161,6 +175,7 @@ class NamespacePool:
         if self.policy.kick_breaker_enabled:
             await self._verify_new_page_domain(page, ctx)
 
+        # 5. 登记新标签页租约并移至 LRU 队列末尾
         now_created = self.monotonic_fn()
         entry = TabEntry(
             session_key=session_key,
@@ -175,6 +190,7 @@ class NamespacePool:
         self.tabs.move_to_end(session_key)
         return entry, True
 
+    # 校验刚打开的页面是否停留在允许域名白名单内（防刚打开就被风控踢走）
     async def _verify_new_page_domain(self, page: Any, ctx: Any) -> None:
         try:
             cur_url = str(page.url or "")
@@ -198,6 +214,7 @@ class NamespacePool:
             last_url=observed,
         )
 
+    # 释放指定 session_key 的标签页（close=False 时优先放回空闲池，否则直接关闭）
     async def release_tab_unlocked(
         self, ctx: Any, *, session_key: str, close: bool = False
     ) -> bool:
@@ -207,6 +224,7 @@ class NamespacePool:
         await recycle_or_close_entry(self.policy, self.idle_pool, entry, ctx, close=close)
         return True
 
+    # 关闭本命名空间下全部活跃页签与空闲池页签（需在持有锁或退出兜底时调用）
     async def close_all_unlocked(self, ctx: Any | None = None) -> int:
         closed_count = 0
         for entry in list(self.tabs.values()):
@@ -218,10 +236,12 @@ class NamespacePool:
             closed_count += 1
         return closed_count
 
+    # 仅清空内存引用而不调用底层 close（用于 CDP 已断开时的状态重置）
     def clear_state_only(self) -> None:
         self.tabs.clear()
         self.idle_pool.clear()
 
+    # 导出当前命名空间的完整诊断快照（供 /api/v1/debug 与 MCP 调试工具读取）
     def debug_snapshot(self) -> dict[str, Any]:
         now = self.monotonic_fn()
         self._prune_kick_window(now)

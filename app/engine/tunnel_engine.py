@@ -31,7 +31,8 @@ def _load_async_playwright() -> Callable[[], Any]:
     return async_playwright
 
 
-# 核心持久化 CDP 隧道底座引擎
+# 核心持久化 CDP 隧道底座引擎：
+# 统一持有唯一 Patchright CDP 长连接，并按命名空间（gemini / taobao / boss 等）隔离页签与限流。
 class TunnelEngine:
     # 初始化 CDP 解析回调、全局配置、环形日志缓冲与三大默认命名空间
     def __init__(
@@ -65,11 +66,12 @@ class TunnelEngine:
         self._connect_lock = asyncio.Lock()
         self._automation_pages: list[Any] = []
 
+        # 预建三大内置命名空间（gemini / taobao / boss），各自拥有独立锁、标签池与节流器
         self._pools: dict[str, NamespacePool] = _conn.build_builtin_namespaces(
             self.cfg, self.log_buffer, self._monotonic
         )
 
-    # 获取或动态创建指定命名空间的隔离池
+    # 获取或动态创建指定命名空间的隔离池（未预建的自定义命名空间默认最多 4 个标签页且不限流）
     def get_namespace(self, namespace: str) -> NamespacePool:
         name = namespace.strip().lower()
         if not name:
@@ -95,12 +97,15 @@ class TunnelEngine:
     def connected(self) -> bool:
         return self._is_browser_connected()
 
+    # 内部连接存活探测（校验 _connected 标志与浏览器对象状态）
     def _is_browser_connected(self) -> bool:
         return _conn.is_browser_connected(self._connected, self._browser)
 
+    # 与 Chrome 断开连接但不关闭用户浏览器（按需清理自建标签页）
     async def _detach_without_closing_browser(self, *, close_owned_tabs: bool) -> None:
         await _conn.detach_without_closing_browser(self, close_owned_tabs=close_owned_tabs)
 
+    # 建立或重连 Patchright CDP 长连接（is_reconnect=True 时累计重连次数）
     async def connect(self, *, is_reconnect: bool = False) -> None:
         await _conn.connect_cdp(
             self, is_reconnect=is_reconnect, playwright_loader=_load_async_playwright
@@ -120,10 +125,11 @@ class TunnelEngine:
             raise RuntimeError("Chrome CDP 自动重连失败")
         return self._browser
 
+    # 为指定命名空间构造新标签页工厂（支持独立监督窗口或默认上下文开页）
     def _make_page_factory(self, pool: NamespacePool):
         return _conn.make_page_factory(self, pool)
 
-    # 获取当前默认 BrowserContext
+    # 获取当前默认 BrowserContext（用户日常 Chrome 的主上下文）
     async def get_default_context(self) -> Any:
         browser = await self.ensure_connected()
         contexts = getattr(browser, "contexts", None) or []
@@ -131,36 +137,46 @@ class TunnelEngine:
             raise RuntimeError("已连接 Chrome CDP，但未发现任何可用 BrowserContext")
         return contexts[0]
 
+    # 确保指定命名空间与 session_key 存在可用标签页（无则新建或从空闲池复用）
     async def ensure_tab(self, **kwargs: Any) -> dict[str, Any]:
         return await _prims.ensure_tab(self, **kwargs)
 
+    # 释放指定标签页（放回空闲池复用或直接关闭）
     async def release_tab(self, **kwargs: Any) -> dict[str, Any]:
         return await _prims.release_tab(self, **kwargs)
 
+    # 强制换血/刷新指定标签页（销毁旧页签并重开）
     async def refresh_tab(self, **kwargs: Any) -> dict[str, Any]:
         return await _prims.refresh_tab(self, **kwargs)
 
+    # 在目标标签页上下文中执行 JS 表达式并返回结果
     async def eval_on_page(self, **kwargs: Any) -> dict[str, Any]:
         return await _prims.eval_on_page(self, **kwargs)
 
+    # 借用目标标签页登录态发起同源/带 Cookie 的浏览器内 fetch 请求
     async def fetch_on_page(self, **kwargs: Any) -> dict[str, Any]:
         return await _prims.fetch_on_page(self, **kwargs)
 
+    # 读取指定 URL 作用域下的浏览器 Cookie
     async def get_cookies(self, **kwargs: Any) -> dict[str, Any]:
         return await _prims.get_cookies(self, **kwargs)
 
+    # 在目标标签页上按序执行一组 DOM 交互动作（点击、输入、等待、上传、下载等）
     async def interact_on_page(self, **kwargs: Any) -> dict[str, Any]:
         return await _actions.interact_on_page(self, **kwargs)
 
+    # 对指定源站执行只读连通性探活，返回状态码、最终 URL 与耗时
     async def probe_origin(self, *, url: str, namespace: str = "debug") -> dict[str, Any]:
         return await _prims.probe_origin(self, url=url, namespace=namespace)
 
+    # 将动作字典中的 selector/role/text 解析为 Patchright Locator 对象
     @staticmethod
     def _resolve_action_locator(
         page: Any, action: dict[str, Any], *, default_first: bool = True
     ) -> Any:
         return resolve_action_locator(page, action, default_first=default_first)
 
+    # 校验并归一化下载目标路径，防止路径穿越越出允许的下载根目录
     @staticmethod
     def _resolve_safe_download_path(save_as: str, allowed_root: Path) -> Path:
         return resolve_safe_download_path(save_as, allowed_root)
@@ -195,10 +211,12 @@ class TunnelEngine:
         closed: dict[str, int] = {}
         for name, pool in target_items:
             if ctx is None:
+                # 浏览器已断开时仅清空内存状态，避免关闭句柄报错
                 pool.clear_state_only()
                 closed[name] = 0
                 continue
             try:
+                # 尝试在 3 秒内获取命名空间锁安全关闭；超时则强制兜底清理
                 async with asyncio.timeout(3.0):
                     async with pool.lock:
                         closed[name] = await pool.close_all_unlocked(ctx=ctx)
@@ -233,7 +251,7 @@ class TunnelEngine:
                 items.append(row)
         return items
 
-    # 输出健康探活摘要
+    # 输出健康探活摘要（供 GET /api/v1/health 与启动器探活使用）
     def health_summary(self) -> dict[str, Any]:
         namespaces_brief = {
             name: {
@@ -257,7 +275,7 @@ class TunnelEngine:
             "namespaces": namespaces_brief,
         }
 
-    # 输出完整统一调试诊断快照
+    # 输出完整统一调试诊断快照（含各命名空间详细状态与环形日志缓冲）
     def debug_overview(self, *, error_limit: int = 30) -> dict[str, Any]:
         return {
             "service": "chrome-cdp-tunnel",

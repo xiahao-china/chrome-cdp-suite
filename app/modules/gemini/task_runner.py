@@ -21,6 +21,7 @@ logger = logging.getLogger(__name__)
 
 # 后台任务调度器，负责崩溃恢复与多 Worker 异步消费
 class TaskRunner:
+    # 初始化数据库、内存队列、浏览器页签管理器与驱动工厂
     def __init__(
         self,
         db: Any,
@@ -35,6 +36,7 @@ class TaskRunner:
         self.settings = settings
         self._driver_factory = driver_factory
         self._workers: list[asyncio.Task] = []
+        # 记录每条运行中任务对应的取消信号，供 cancel_task() 即时中断等待循环
         self._cancel_events: dict[str, asyncio.Event] = {}
 
     # 触发指定任务的取消事件，使正在运行的 wait_until_done 立即退出
@@ -45,25 +47,28 @@ class TaskRunner:
             return True
         return False
 
-    # 启动恢复：将残留 running 标为 interrupted，并把 queued 任务按创建时间重新入队
+    # 启动恢复：将上次进程异常退出残留的 running 标为 interrupted，并将 queued 任务重新入队
     async def recover(self) -> None:
         async with self.db.write_tx() as conn:
             await tasks_repo.interrupt_running(conn)
         for tid in await tasks_repo.list_by_status(self.db.conn, "queued"):
             await self.queue.put(tid)
 
+    # 启动后台消费协程池（并发数由 settings.max_concurrent_tasks 控制）
     async def start(self) -> None:
         if self._workers:
             return
         count = max(1, int(getattr(self.settings, "max_concurrent_tasks", 1) or 1))
         self._workers = [asyncio.create_task(self._worker_loop(i)) for i in range(count)]
 
+    # 优雅停止所有消费协程并等待取消完成
     async def stop(self) -> None:
         for w in self._workers:
             w.cancel()
         await asyncio.gather(*self._workers, return_exceptions=True)
         self._workers.clear()
 
+    # 单个 Worker 常驻循环：持续从队列拉取 task_id 并执行，异常不退出循环
     async def _worker_loop(self, worker_id: int) -> None:
         while True:
             task_id = await self.queue.get()
@@ -78,6 +83,7 @@ class TaskRunner:
             finally:
                 self.queue.task_done()
 
+    # 判断即将用于“新对话”的页面是否残留历史内容/草稿/附件（脏页需显式触发 new_chat）
     async def _is_dirty_new_chat_page(self, driver: Any, state: Any) -> bool:
         if state.response_count > 0:
             return True
@@ -89,10 +95,12 @@ class TaskRunner:
                 return True
         return False
 
+    # 若页面已跳转至具体对话链接（/app/<id>），回填保存到 sessions 表便于后续续聊
     async def _maybe_backfill_url(self, conn: Any, thread_id: str, url: str) -> None:
         if url.startswith("https://gemini.google.com/app/"):
             await sessions_repo.update_url(conn, thread_id=thread_id, url=url)
 
+    # 检测并下载 Gemini 回复中生成的文件附件（落盘到任务指定目录或默认 downloads/<task_id>）
     async def _collect_generated_files(
         self, driver: Any, task: dict[str, Any], task_id: str
     ) -> list[dict[str, Any]] | None:
@@ -122,10 +130,12 @@ class TaskRunner:
         model_tier: str | None,
         cancel_ev: asyncio.Event,
     ) -> tuple[str, list[dict[str, Any]] | None, str]:
+        # 1. 校验网页登录态
         state = await driver.check_state()
         if not state.logged_in:
             raise DomError("not_logged_in", "sign_in", "Gemini 网页未登录")
 
+        # 2. 对齐会话上下文：新对话遇到脏页时清空重开；续聊时若 URL 不一致则切回目标对话
         if is_new_chat:
             if await self._is_dirty_new_chat_page(driver, state):
                 await driver.new_chat()
@@ -136,11 +146,13 @@ class TaskRunner:
         ):
             await driver.select_conversation(session["url"])
 
+        # 3. 切换对话模式（如 task / 常规）与目标模型档位（如 thinking / pro）
         if task.get("chat_mode") and hasattr(driver, "set_mode"):
             await driver.set_mode(task["chat_mode"])
         if model_tier:
             await driver.switch_model(model_tier)
 
+        # 4. 如有附件则先清理输入框可能残留的旧附件，再上传本次附件
         if task.get("attachments"):
             att_paths = json.loads(task["attachments"])
             if att_paths:
@@ -150,12 +162,14 @@ class TaskRunner:
                             await driver.clear_attachments()
                 await driver.upload_attachments(att_paths)
 
+        # 5. 记录发送前回复数量基线，提交提示词并轮询等待生成结束
         before_progress = await driver.poll_progress()
         await driver.send_prompt(task["prompt"])
 
         poll_interval = float(getattr(self.settings, "poll_interval", 2.0))
         base_timeout = float(getattr(self.settings, "task_timeout", 600.0))
         is_task_mode = task.get("chat_mode") == "task"
+        # 任务模式（如 Deep Research 等长耗时任务）使用更长超时与无响应容忍窗口
         timeout = (
             max(base_timeout, float(getattr(self.settings, "task_mode_timeout", 1800.0)))
             if is_task_mode
@@ -171,6 +185,7 @@ class TaskRunner:
             no_response_timeout=no_resp_timeout,
         )
 
+        # 6. 按模式提取代码块 JSON 或 Markdown 正文，并收集生成的文件附件
         if task["mode"] == "code":
             result_body = json.dumps(await driver.extract_code(), ensure_ascii=False)
         else:
@@ -192,6 +207,7 @@ class TaskRunner:
         thread_id = task["thread_id"] or uuid4().hex
         model_tier = task["model_tier"] or getattr(self.settings, "default_model_tier", None)
 
+        # 未指定 thread_id 时预创建会话记录；指定了则先校验该会话是否已关闭
         if not has_initial_thread:
             async with self.db.write_tx() as conn:
                 await sessions_repo.upsert(
@@ -209,8 +225,10 @@ class TaskRunner:
 
         active_page = None
         try:
+            # 按 thread_id 独占对应浏览器标签页，避免同一会话并发操作串台
             async with self.browser.acquire_page(thread_id) as page:
                 active_page = page
+                # 拿到页锁后再次复查任务是否已被取消、会话是否已关闭
                 latest_task = await tasks_repo.get(self.db.conn, task_id)
                 if latest_task is None or latest_task.get("status") == "cancelled":
                     return
@@ -237,6 +255,7 @@ class TaskRunner:
                     model_tier=model_tier,
                     cancel_ev=cancel_ev,
                 )
+                # 执行成功：回填对话 URL、写入结果并刷新会话活跃时间
                 async with self.db.write_tx() as conn:
                     await self._maybe_backfill_url(conn, thread_id, after_url)
                     await tasks_repo.mark_done(
@@ -248,12 +267,14 @@ class TaskRunner:
                     )
                     await sessions_repo.touch(conn, thread_id)
         except TaskCancelledError as exc:
+            # 用户主动取消：尽量回填已生成的对话 URL 并标记 cancelled
             async with self.db.write_tx() as conn:
                 await self._maybe_backfill_url(
                     conn, thread_id, str(getattr(active_page, "url", "") or "")
                 )
                 await tasks_repo.mark_cancelled(conn, task_id, error=str(exc))
         except DomError as exc:
+            # DOM 结构异常或未登录：记录诊断事件到 dom_events 表并标记任务失败
             async with self.db.write_tx() as conn:
                 await self._maybe_backfill_url(
                     conn, thread_id, str(getattr(active_page, "url", "") or "")
@@ -268,6 +289,7 @@ class TaskRunner:
                 )
                 await tasks_repo.mark_failed(conn, task_id, error=str(exc))
         except Exception as exc:
+            # 其他未预期异常：记录异常类型与消息，标记任务失败
             async with self.db.write_tx() as conn:
                 await self._maybe_backfill_url(
                     conn, thread_id, str(getattr(active_page, "url", "") or "")

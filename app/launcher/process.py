@@ -1,4 +1,5 @@
-# 后台子进程拉起、日志轮转与角色停止编排模块。
+# 后台子进程拉起、日志轮转与角色停止编排模块：
+# 负责跨平台无黑框后台进程创建、端口就绪轮询、超时清理与 --stop / --stop --all 停机流程。
 
 from __future__ import annotations
 
@@ -11,12 +12,12 @@ from typing import Any
 
 from app.core.instance_marker import RunningInstance
 
-# 后台日志轮转阈值（5 MiB）与等待服务端口就绪的最大超时秒数
+# 后台日志轮转阈值（5 MiB）与等待服务端口就绪的最大超时秒数（预留 Chrome 首次授权弹窗等待）
 _MAX_LOG_BYTES = 5 * 1024 * 1024
 _BG_READY_TIMEOUT_SEC = 195.0
 
 
-# 兼容单参 monkeypatch 的按角色查重包装函数
+# 兼容单参 monkeypatch 的按角色查重包装函数（优先按 role 精确过滤 tunnel / suite）
 def _find_role_instance(marker_path: Path, role: str) -> RunningInstance | None:
     import app.launcher as _pkg
 
@@ -26,7 +27,7 @@ def _find_role_instance(marker_path: Path, role: str) -> RunningInstance | None:
         return _pkg.find_existing_instance(marker_path)
 
 
-# 兼容单参 monkeypatch 的按角色全量扫描包装函数
+# 兼容单参 monkeypatch 的按角色全量扫描包装函数（用于停止所有同名残留实例）
 def _find_all_role_instances(marker_path: Path, role: str) -> list[RunningInstance]:
     import app.launcher as _pkg
 
@@ -36,7 +37,7 @@ def _find_all_role_instances(marker_path: Path, role: str) -> list[RunningInstan
         return _pkg.find_all_running_instances(marker_path)
 
 
-# 当后台日志超过单文件上限时滚动备份为 .log.1
+# 当后台日志超过单文件上限（5 MiB）时滚动备份为 .log.1，防止日志无限膨胀
 def _rotate_log_if_needed(log_path: Path) -> None:
     log_path.parent.mkdir(parents=True, exist_ok=True)
     if log_path.is_file() and log_path.stat().st_size > _MAX_LOG_BYTES:
@@ -48,7 +49,7 @@ def _rotate_log_if_needed(log_path: Path) -> None:
             pass
 
 
-# 读取自指定字节偏移之后新增的日志尾部内容，用于在启动失败时展示报错原因
+# 读取自指定字节偏移之后新增的日志尾部内容，用于在后台启动失败或超时时展示报错原因
 def _read_new_log_tail(log_path: Path, offset: int, max_chars: int = 1200) -> str:
     if not log_path.is_file():
         return ""
@@ -89,6 +90,7 @@ def _popen_detached_background(
         "close_fds": True,
     }
     if os.name == "nt":
+        # Windows：组合无窗口 + 独立进程组 + 脱离 Job 对象，防止父控制台关闭时误杀后台守护进程
         no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
         new_grp = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
         breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
@@ -107,6 +109,7 @@ def _popen_detached_background(
                     **base_kwargs,
                 )
             except OSError:
+                # 部分受限 Job 环境不允许 BREAKAWAY，降级为无窗口 + 独立进程组重试
                 return subprocess.Popen(
                     cmd,
                     stdout=log_fp,
@@ -114,6 +117,7 @@ def _popen_detached_background(
                     creationflags=no_win | new_grp,
                     **base_kwargs,
                 )
+    # POSIX（macOS / Linux）：通过 start_new_session=True 脱离当前会话
     with log_path.open("ab") as log_fp:
         return subprocess.Popen(
             cmd,
@@ -124,7 +128,8 @@ def _popen_detached_background(
         )
 
 
-# 通用无窗口后台服务拉起函数（供隧道底座与三合一中枢共用）
+# 通用无窗口后台服务拉起函数（供 19000 隧道底座与 19100 三合一中枢共用）：
+# 拉起子进程后持续轮询端口监听（以及可选的 cdp_connected 状态），失败或超时自动清理并回显日志
 def _spawn_background_server(
     settings_obj: Any,
     runtime_dir: Path,
@@ -146,10 +151,12 @@ def _spawn_background_server(
     target_host = host or settings_obj.host
     target_port = port or settings_obj.port
     _rotate_log_if_needed(log_path)
+    # 记录启动前的日志偏移量，便于出错时仅提取本次启动产生的新日志
     offset = log_path.stat().st_size if log_path.is_file() else 0
 
     exe = str(executable_override) if executable_override is not None else sys.executable
     tail_args = list(extra_args or [])
+    # 打包态直接运行 exe + serve_flag；开发态通过 python -m app.launcher + serve_flag 启动
     cmd = (
         [exe, serve_flag, *tail_args]
         if frozen
@@ -164,6 +171,7 @@ def _spawn_background_server(
         cmd, runtime_dir=runtime_dir, log_path=log_path, extra_env=extra_env
     )
 
+    # 轮询等待目标端口就绪；若子进程提前异常退出则立即抛出并附带尾部日志
     deadline = time.monotonic() + _BG_READY_TIMEOUT_SEC
     while time.monotonic() < deadline:
         if _pkg._is_tcp_listening(target_host, target_port):
@@ -188,6 +196,7 @@ def _spawn_background_server(
             raise RuntimeError(f"{msg}\n{detail}" if detail else msg)
         time.sleep(0.25)
 
+    # 等待超时：强停残留子进程并清理 PID 标记
     timed_out_marker = _find_role_instance(marker_path, role)
     if timed_out_marker is not None and timed_out_marker.pid != proc.pid:
         _pkg.terminate_process(timed_out_marker.pid, timeout=3.0)
@@ -198,7 +207,7 @@ def _spawn_background_server(
     raise TimeoutError(f"{msg}\n{detail}" if detail else msg)
 
 
-# 停止指定角色的全部实例并移除对应 PID 标记
+# 停止指定角色的全部实例并移除对应 PID 标记（兼容 Windows venv shim 父子双进程清理）
 def _stop_role_instances(marker_path: Path, role: str, label: str) -> list[int]:
     import app.launcher as _pkg
 
@@ -211,6 +220,7 @@ def _stop_role_instances(marker_path: Path, role: str, label: str) -> list[int]:
     for inst in instances:
         if _pkg.is_process_alive(inst.pid) and _pkg.terminate_process(inst.pid, timeout=5.0):
             stopped_pids.append(inst.pid)
+        # 若记录了 venv shim / PyInstaller 引导父进程 ppid，稍等其自然退出，未退则兜底终止
         if inst.ppid and inst.ppid not in stopped_pids and inst.source == "pid_file":
             wait_deadline = time.monotonic() + 1.5
             while time.monotonic() < wait_deadline and _pkg.is_process_alive(inst.ppid):
@@ -223,7 +233,9 @@ def _stop_role_instances(marker_path: Path, role: str, label: str) -> list[int]:
     return stopped_pids
 
 
-# 处理 --stop / --stop --all：先停 19100 并通过 HTTP 主动清全部业务页签，再按需停 19000
+# 处理 --stop / --stop --all：
+# 1. 先停 19100 业务中枢，并通过 HTTP 主动清理三大业务自建标签页
+# 2. 若传 --all 则连同 19000 底座一并停止；否则保留 19000 常驻以便下次零弹窗秒连
 def _handle_stop(
     settings_obj: Any,
     tunnel_marker: Path,

@@ -22,8 +22,9 @@ from app.client.tunnel_models import (
 )
 
 
-# 轻量化异步隧道客户端
+# 轻量化异步隧道客户端：将浏览器/CDP 原语封装为对 19000 底座的 HTTP 调用
 class TunnelClient(TunnelClientOpsMixin):
+    # 初始化隧道客户端（trust_env=False 绕过系统代理，确保本机 127.0.0.1 直连不走代理）
     def __init__(
         self,
         base_url: str = "http://127.0.0.1:19000",
@@ -44,24 +45,30 @@ class TunnelClient(TunnelClientOpsMixin):
         self.tunnel_cwd = Path(tunnel_cwd) if tunnel_cwd else None
         self.startup_timeout_s = max(2.0, startup_timeout_s)
 
+        # 若外部传入自定义 AsyncClient（如单测 ASGITransport），退出时不代为关闭
         self._external_client = http_client is not None
         self._client = http_client or httpx.AsyncClient(
             base_url=self.base_url, timeout=self.timeout, trust_env=False
         )
 
+    # 支持 async with TunnelClient(...) 上下文管理器协议
     async def __aenter__(self) -> TunnelClient:
         return self
 
+    # 退出异步上下文时自动释放内部 HTTP 连接池
     async def __aexit__(self, _exc_type, _exc, _tb) -> None:
         await self.aclose()
 
+    # 关闭内部自建的 httpx.AsyncClient（外部注入的客户端由调用方自行管理）
     async def aclose(self) -> None:
         if not self._external_client:
             await self._client.aclose()
 
+    # 构造带可选 Bearer Token 的请求头
     def _headers(self) -> dict[str, str]:
         return build_headers(self.token)
 
+    # 统一发起 HTTP 请求并将网络异常 / 4xx / 5xx 响应转换为 TunnelClientError
     async def _request(
         self,
         method: str,
@@ -94,15 +101,18 @@ class TunnelClient(TunnelClientOpsMixin):
             )
         return resp.json()
 
+    # 查询 19000 底座健康状态（含 cdp_connected 与各命名空间摘要）
     async def health(self) -> dict[str, Any]:
         return await self._request("GET", "/api/v1/health", timeout=5.0)
 
+    # 快速判断 19000 底座是否在线且已连上 Chrome CDP
     async def is_alive(self) -> bool:
         try:
             return bool((await self.health()).get("cdp_connected"))
         except TunnelClientError:
             return False
 
+    # 解析自动拉起底座时要执行的命令行（默认使用当前解释器运行 app.launcher）
     def _resolve_start_command(self) -> list[str]:
         return resolve_start_command(self.tunnel_command, self.tunnel_cwd)
 
@@ -121,6 +131,7 @@ class TunnelClient(TunnelClientOpsMixin):
                 "或初始化 TunnelClient(auto_start=True)。"
             )
 
+        # 以后台脱离模式拉起隧道进程，随后轮询 /api/v1/health 直到 CDP 连接成功
         cmd = self._resolve_start_command()
         subprocess.Popen(cmd, **build_popen_kwargs(self.tunnel_cwd))
 
@@ -139,6 +150,8 @@ class TunnelClient(TunnelClientOpsMixin):
         )
 
     # ── 标签页管理原语 ──
+
+    # 确保指定命名空间与会话键对应的标签页存在并就绪（必要时打开或强刷）
     async def ensure_tab(
         self,
         *,
@@ -163,6 +176,7 @@ class TunnelClient(TunnelClientOpsMixin):
         )
         return await self._request("POST", "/api/v1/tabs/ensure", json_body=payload)
 
+    # 释放指定标签页（close=False 优先回收到空闲池，close=True 直接关闭）
     async def release_tab(
         self, *, namespace: str, session_key: str = "default", close: bool = False
     ) -> dict[str, Any]:
@@ -172,6 +186,7 @@ class TunnelClient(TunnelClientOpsMixin):
             json_body={"namespace": namespace, "session_key": session_key, "close": close},
         )
 
+    # 强制换血刷新标签页，可选同时复位该命名空间的防踢熔断器
     async def refresh_tab(
         self,
         *,
@@ -187,6 +202,7 @@ class TunnelClient(TunnelClientOpsMixin):
         )
         return await self._request("POST", "/api/v1/tabs/refresh", json_body=payload)
 
+    # 在目标标签页中执行 JS 表达式（默认 isolated_context=True 在隔离世界执行，规避页面检测）
     async def eval(
         self,
         *,

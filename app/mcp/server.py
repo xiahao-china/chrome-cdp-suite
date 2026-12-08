@@ -1,4 +1,5 @@
-# 三合一统一能力中枢 MCP 服务端骨架与公共辅助方法。
+# 三合一统一能力中枢 MCP 服务端骨架与公共辅助方法：
+# 声明全部 22 个 MCP 工具清单、服务依赖注入容器，以及 Streamable HTTP 挂载构造器。
 
 from __future__ import annotations
 
@@ -12,6 +13,7 @@ from mcp.server.mcpserver import MCPServer
 from app.core.config import settings
 from app.core.security import mcp_transport_security
 
+# 暴露给外部 AI 客户端（Cursor / Claude / Gemini CLI 等）的 MCP 系统使用说明
 INSTRUCTIONS = (
     "Chrome CDP 三合一全能本地桥接中枢（底层共享 19000 持久 CDP 隧道，零重复弹窗）："
     "1) Gemini：gemini_submit_task 提交重推理/代码设计子任务，gemini_get_task_status 轮询，"
@@ -25,6 +27,7 @@ INSTRUCTIONS = (
     "tunnel_refresh_namespace / tunnel_probe_origin。"
 )
 
+# 统一对外注册的全部 22 个 MCP 工具名称白名单（用于自检与单测断言）
 SUITE_TOOL_NAMES = (
     "tunnel_debug_overview",
     "tunnel_list_tabs",
@@ -51,6 +54,7 @@ SUITE_TOOL_NAMES = (
 )
 
 
+# 延迟注入的业务服务容器：在 suite_main.lifespan 初始化完毕后由外部填充，退出时清空
 @dataclass
 class SuiteMcpServices:
     tunnel_client: Any = None
@@ -61,12 +65,14 @@ class SuiteMcpServices:
     taobao_media: Any = None
 
 
+# 校验某项业务服务已完成初始化，未就绪时抛出明确提示
 def require_svc(svc: Any, name: str) -> Any:
     if svc is None:
         raise RuntimeError(f"{name} 尚未初始化")
     return svc
 
 
+# 将业务层抛出的 FastAPI HTTPException 统一转化为 MCP 规范可识别的 ValueError
 async def call_http_tool(coro: Awaitable[Any]) -> Any:
     """将业务层的 HTTPException 统一转化为 MCP 工具标准 ValueError。"""
     try:
@@ -75,6 +81,7 @@ async def call_http_tool(coro: Awaitable[Any]) -> Any:
         raise ValueError(f"HTTP {exc.status_code}: {exc.detail}") from exc
 
 
+# 构建挂载于 /mcp 的 Streamable HTTP ASGI 应用（附加本机 DNS 重绑定防护）
 def build_suite_mcp_app(server: MCPServer):
     return server.streamable_http_app(
         streamable_http_path="/mcp",

@@ -1,10 +1,7 @@
-# CDP 连接、断线重连、独立监督窗口工厂与内置命名空间策略装配模块。
+# CDP 连接、断线重连、当前窗口标签页工厂与内置命名空间策略装配模块。
 
 from __future__ import annotations
 
-import asyncio
-import logging
-import time
 from collections.abc import Callable
 from contextlib import suppress
 from typing import Any
@@ -14,8 +11,6 @@ from app.core.log_buffer import RingLogBuffer
 from app.engine.download import reset_cdp_download_behavior
 from app.engine.namespaces import NamespacePolicy, NamespacePool
 from app.engine.throttle import NamespaceThrottle
-
-logger = logging.getLogger(__name__)
 
 
 # 注册 gemini / taobao / boss 三个内置命名空间策略
@@ -187,52 +182,13 @@ async def connect_cdp(
         engine._ever_connected = True
 
 
-# 为启用独立窗口监督的命名空间构造或复用同一自动化 Chrome 窗口内的标签页
+# 在当前已打开的 Chrome 窗口中创建新标签页（不再新建独立窗口）
 def make_page_factory(engine: Any, pool: NamespacePool):
-    if not pool.policy.separate_window or not engine.cfg.dedicated_window_enabled:
-        return None
-
     async def _factory(ctx: Any) -> Any:
         engine._automation_pages = [
             p for p in engine._automation_pages if not getattr(p, "is_closed", lambda: True)()
         ]
-        page: Any = None
-        if engine._automation_pages:
-            anchor = engine._automation_pages[-1]
-            if hasattr(anchor, "bring_to_front"):
-                with suppress(Exception):
-                    await anchor.bring_to_front()
-            page = await ctx.new_page()
-        elif engine._browser is not None and hasattr(engine._browser, "new_browser_cdp_session"):
-            cdp = None
-            try:
-                before_ids = {id(p) for p in getattr(ctx, "pages", [])}
-                cdp = await engine._browser.new_browser_cdp_session()
-                target_res = await cdp.send(
-                    "Target.createTarget", {"url": "about:blank", "newWindow": True}
-                )
-                if isinstance(target_res, dict) and target_res.get("targetId"):
-                    deadline = time.monotonic() + 2.5
-                    while time.monotonic() < deadline:
-                        for cand in getattr(ctx, "pages", []):
-                            if id(cand) not in before_ids:
-                                page = cand
-                                break
-                        if page is not None:
-                            break
-                        await asyncio.sleep(0.05)
-            except Exception as exc:
-                logger.debug(
-                    "通过 Target.createTarget 新建独立监督窗口失败，回退 new_page: %s", exc
-                )
-            finally:
-                if cdp is not None:
-                    with suppress(Exception):
-                        await cdp.detach()
-
-        if page is None:
-            page = await ctx.new_page()
-
+        page = await ctx.new_page()
         engine._automation_pages.append(page)
         if engine.cfg.ui_bring_to_front and hasattr(page, "bring_to_front"):
             with suppress(Exception):
