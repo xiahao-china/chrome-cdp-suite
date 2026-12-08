@@ -9,11 +9,11 @@ from types import SimpleNamespace
 import pytest
 from fastapi import HTTPException
 
-from app.modules.boss.driver import BossApiError, BossDriver, RiskLockActiveError
-from app.modules.boss.risk_lock import RiskLock
-from app.modules.boss.schemas import JobDetailRequest
-from app.modules.boss.service import BossService
-from app.modules.boss.throttle import RequestThrottle
+from app.suite.modules.boss.driver import BossApiError, BossDriver, RiskLockActiveError
+from app.suite.modules.boss.risk_lock import RiskLock
+from app.suite.modules.boss.schemas import JobDetailRequest
+from app.suite.modules.boss.service import BossService
+from app.suite.modules.boss.throttle import RequestThrottle
 
 
 # 验证 BOSS get_job_detail 优先 card.json、风控不回退 detail.json 及 8–14s 详情慢间隔

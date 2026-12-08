@@ -77,7 +77,7 @@ def _is_matching_dev_cmdline(
         or "app/launcher.py" in lower
         or "app\\launcher.py" in lower
         or "run_launcher.py" in lower
-        or "app.main:app" in lower
+        or "app.tunnel.app:app" in lower
     )
 
 

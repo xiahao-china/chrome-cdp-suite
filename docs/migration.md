@@ -34,7 +34,7 @@ $env:TAOBAO_CDP_URL = "http://127.0.0.1:19000/compat/taobao"
 将 `BossBrowserManager` 的底层执行切换为调用 `TunnelClient` 的 `boss` 命名空间（内置单常驻页 `https://www.zhipin.com/`、3.5–6.5s 间隔、10–12 次冷却 15–25s、35 次/45 分钟换血与 `about:blank` 防踢熔断）：
 
 ```python
-from app.client.tunnel_client import TunnelClient
+from app.suite.client.tunnel_client import TunnelClient
 
 client = TunnelClient(
     base_url="http://127.0.0.1:19000",
@@ -72,7 +72,7 @@ resp = await client.fetch(
 将 `GeminiDriver` 的页面获取、DOM 交互、附件上传与文件下载委托给 `gemini` 命名空间（支持多 `session_key` 绑定、LRU 回收池与 `ScopedCdpDownloadSession` 双保险下载）：
 
 ```python
-from app.client.tunnel_client import TunnelClient
+from app.suite.client.tunnel_client import TunnelClient
 
 async with TunnelClient(
     base_url="http://127.0.0.1:19000",

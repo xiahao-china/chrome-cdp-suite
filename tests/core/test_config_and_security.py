@@ -7,7 +7,7 @@ from httpx import ASGITransport, AsyncClient
 
 from app.core.config import Settings, settings
 from app.core.security import _matches_host, _matches_origin, is_valid_token
-from app.main import create_app
+from app.tunnel.app import create_app
 
 
 # 验证默认端口为 19000 且与 8765 / 8766 / 19222 不冲突

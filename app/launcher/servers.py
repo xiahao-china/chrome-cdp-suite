@@ -9,7 +9,7 @@ from typing import Any
 
 
 # 运行 19000 持久化隧道进程主体（对应 --tunnel-serve 子进程）：
-# 负责防重检查、写入 bridge.pid 标记、准备 Chrome CDP 模式并阻塞启动 uvicorn(app.main:create_app)
+# 负责防重检查、写入 bridge.pid、准备 Chrome CDP 模式并启动 uvicorn(app.tunnel.app)
 def _run_tunnel_server(
     settings_obj: Any,
     runtime_dir: Path,
@@ -21,7 +21,7 @@ def _run_tunnel_server(
     import uvicorn
 
     import app.launcher as _pkg
-    from app.main import create_app
+    from app.tunnel.app import create_app
 
     # 1. 防重检查：若已有 19000 隧道实例存活则直接退出；若端口被其他程序占用则抛错
     existing = _pkg._find_role_instance(marker_path, "tunnel")
@@ -84,7 +84,7 @@ def _run_tunnel_server(
 
 
 # 运行 19100 三合一能力中枢进程主体（对应 --serve 后台子进程或 --foreground 前台调试）：
-# 启动前自动确保 19000 底座已在线，随后阻塞运行 uvicorn(app.suite_main:create_suite_app)
+# 启动前自动确保 19000 底座已在线，随后阻塞运行 uvicorn(app.suite.app:create_suite_app)
 def _run_suite_server(
     settings_obj: Any,
     runtime_dir: Path,
@@ -99,7 +99,7 @@ def _run_suite_server(
     import uvicorn
 
     import app.launcher as _pkg
-    from app.suite_main import create_suite_app
+    from app.suite.app import create_suite_app
 
     # 1. 防重检查与端口占用检测
     existing = _pkg._find_role_instance(suite_marker, "suite")

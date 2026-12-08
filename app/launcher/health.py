@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from app.engine.cdp import default_chrome_user_data_dir, parse_devtools_active_port
+from app.tunnel.engine.cdp import default_chrome_user_data_dir, parse_devtools_active_port
 
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 

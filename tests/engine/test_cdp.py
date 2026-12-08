@@ -6,7 +6,11 @@ from pathlib import Path
 
 import pytest
 
-from app.engine.cdp import parse_devtools_active_port, resolve_cdp_endpoint, summarize_cdp_target
+from app.tunnel.engine.cdp import (
+    parse_devtools_active_port,
+    resolve_cdp_endpoint,
+    summarize_cdp_target,
+)
 
 
 # 验证 DevToolsActivePort 正常解析与异常拦截

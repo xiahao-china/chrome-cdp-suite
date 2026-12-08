@@ -7,9 +7,9 @@ import json
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from app.api.mcp import TOOL_NAMES
 from app.core.config import settings
-from app.main import create_app
+from app.tunnel.api.mcp import TOOL_NAMES
+from app.tunnel.app import create_app
 
 
 # 从 mcp 2.x call_tool 返回对象中提取结构化字典

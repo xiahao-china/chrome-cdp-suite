@@ -7,7 +7,7 @@ from __future__ import annotations
 from pathlib import Path
 from uuid import uuid4
 
-from app.engine.download import ScopedCdpDownloadSession, save_download_resiliently
+from app.tunnel.engine.download import ScopedCdpDownloadSession, save_download_resiliently
 from tests.conftest import FakeBrowser, FakeDownload, FakePage
 
 

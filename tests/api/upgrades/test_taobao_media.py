@@ -12,10 +12,10 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from PIL import Image
 
-from app.client.tunnel_client import TunnelClient
 from app.core.config import settings
-from app.modules.taobao.media_service import TaobaoMediaService, normalize_alicdn_url
-from app.suite_main import create_suite_app
+from app.suite.app import create_suite_app
+from app.suite.client.tunnel_client import TunnelClient
+from app.suite.modules.taobao.media_service import TaobaoMediaService, normalize_alicdn_url
 
 
 # 验证淘宝买家晒图页面交互、Pillow 缩略压缩、ZIP 打包与 /api/v1/taobao/reviews/pictures

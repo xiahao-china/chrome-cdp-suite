@@ -19,7 +19,7 @@ from app.core.instance_marker import (
     _frozen_candidate_paths,
     _matches_role,
 )
-from app.engine.tunnel_engine import TunnelEngine
+from app.tunnel.engine.tunnel_engine import TunnelEngine
 
 
 # 验证 Windows 后台拉起子进程传了 CREATE_NO_WINDOW + SW_HIDE 且不包含互斥 DETACHED_PROCESS
@@ -92,7 +92,7 @@ async def test_close_owned_tabs_preserves_user_tabs_and_is_idempotent() -> None:
     engine._connected = True
     engine._browser = SimpleNamespace(is_connected=lambda: True, contexts=[ctx])
 
-    from app.engine.namespaces import TabEntry
+    from app.tunnel.engine.namespaces import TabEntry
 
     engine.get_namespace("gemini").tabs["g1"] = TabEntry(
         session_key="g1",

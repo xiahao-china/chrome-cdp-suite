@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 
 from app.core.config import Settings
-from app.engine.tunnel_engine import TunnelEngine
+from app.tunnel.engine.tunnel_engine import TunnelEngine
 
 
 # 模拟 Playwright/Patchright 响应对象
@@ -275,7 +275,10 @@ def make_test_settings(tmp_path: Path) -> Settings:
 @pytest.fixture
 async def fake_tunnel(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     runtime = FakePlaywrightRuntime()
-    monkeypatch.setattr("app.engine.tunnel_engine._load_async_playwright", lambda: lambda: runtime)
+    monkeypatch.setattr(
+        "app.tunnel.engine.tunnel_engine._load_async_playwright",
+        lambda: lambda: runtime,
+    )
     cfg = make_test_settings(tmp_path)
     engine = TunnelEngine(
         cfg=cfg, endpoint_resolver=lambda: "ws://127.0.0.1:9222/devtools/browser/abcdef1234567890"

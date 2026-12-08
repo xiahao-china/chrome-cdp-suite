@@ -7,8 +7,8 @@ from pathlib import Path
 
 import pytest
 
-from app.engine.namespaces import WorkerKickLoopError
-from app.engine.tunnel_engine import TunnelEngine
+from app.tunnel.engine.namespaces import WorkerKickLoopError
+from app.tunnel.engine.tunnel_engine import TunnelEngine
 from tests.conftest import FakePlaywrightRuntime, make_test_settings
 
 
@@ -72,7 +72,10 @@ async def test_boss_kick_loop_circuit_breaker(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     runtime = FakePlaywrightRuntime()
-    monkeypatch.setattr("app.engine.tunnel_engine._load_async_playwright", lambda: lambda: runtime)
+    monkeypatch.setattr(
+        "app.tunnel.engine.tunnel_engine._load_async_playwright",
+        lambda: lambda: runtime,
+    )
     cfg = make_test_settings(tmp_path)
     cfg.boss_max_unexpected_kicks = 2
     engine = TunnelEngine(
@@ -110,7 +113,10 @@ async def test_reconnect_and_never_close_user_chrome(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     runtime = FakePlaywrightRuntime()
-    monkeypatch.setattr("app.engine.tunnel_engine._load_async_playwright", lambda: lambda: runtime)
+    monkeypatch.setattr(
+        "app.tunnel.engine.tunnel_engine._load_async_playwright",
+        lambda: lambda: runtime,
+    )
     cfg = make_test_settings(tmp_path)
     engine = TunnelEngine(
         cfg=cfg, endpoint_resolver=lambda: "ws://127.0.0.1:9222/devtools/browser/test"
@@ -136,3 +142,76 @@ async def test_reconnect_and_never_close_user_chrome(
     assert second_browser.close_called is False
     assert first_browser.close_called is False
     assert runtime.stop_count >= 2
+
+
+# 验证 NamespaceThrottle 动作结束后记时保证净间隔、权重触发冷却，以及连接后重置下载行为
+async def test_throttle_post_completion_and_connect_resets_download_behavior(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from app.tunnel.engine.throttle import NamespaceThrottle
+
+    clock = {"t": 100.0}
+    sleeps: list[float] = []
+
+    async def _fake_sleep(sec: float) -> None:
+        sleeps.append(sec)
+        clock["t"] += sec
+
+    th = NamespaceThrottle(
+        enabled=True,
+        delay_min=4.0,
+        delay_max=4.0,
+        cooldown_min_reqs=4,
+        cooldown_max_reqs=4,
+        cooldown_min_s=20.0,
+        cooldown_max_s=20.0,
+        sleep_fn=_fake_sleep,
+        monotonic_fn=lambda: clock["t"],
+        uniform_fn=lambda a, _b: a,
+        randint_fn=lambda a, _b: a,
+    )
+    # 第 1 次请求耗时 7 秒（> delay_max=4.0），完成后调用 mark_request_completed
+    await th.wait_before_request(weight=3)
+    clock["t"] += 7.0
+    th.mark_request_completed()
+
+    # 立刻发起第 2 次请求：因为完成时间刚刷新，必须严格等待完整净间隔 4.0s
+    await th.wait_before_request(weight=1)
+    assert sleeps == [4.0]
+    th.mark_request_completed()
+
+    # 累计权重已达 3 + 1 = 4，第 3 次请求应触发 20.0s 分段冷却
+    await th.wait_before_request(weight=1)
+    assert sleeps == [4.0, 20.0]
+
+    # 验证 connect_cdp 建立连接后立即将 Browser.setDownloadBehavior 重置为 default
+    cdp_calls: list[tuple[str, dict]] = []
+
+    class _CdpStub:
+        async def send(self, method: str, params: dict | None = None) -> dict:
+            cdp_calls.append((method, dict(params or {})))
+            return {}
+
+        async def detach(self) -> None:
+            pass
+
+    runtime = FakePlaywrightRuntime()
+    monkeypatch.setattr(
+        "app.tunnel.engine.tunnel_engine._load_async_playwright",
+        lambda: lambda: runtime,
+    )
+    cfg = make_test_settings(tmp_path)
+    engine = TunnelEngine(
+        cfg=cfg, endpoint_resolver=lambda: "ws://127.0.0.1:9222/devtools/browser/test"
+    )
+    orig_connect = runtime.chromium.connect_over_cdp
+
+    async def _connect_with_cdp(target: str, timeout: float = 30000):
+        b = await orig_connect(target, timeout=timeout)
+        b.new_browser_cdp_session = lambda: asyncio.sleep(0, result=_CdpStub())
+        return b
+
+    runtime.chromium.connect_over_cdp = _connect_with_cdp
+    await engine.connect()
+    assert ("Browser.setDownloadBehavior", {"behavior": "default"}) in cdp_calls
+    await engine.close()

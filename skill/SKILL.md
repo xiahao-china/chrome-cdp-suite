@@ -43,13 +43,13 @@ description: >-
   6. **会话习惯**：重任务优先新开会话，避免超长对话触发网页端上下文回收；误提交可取消单任务，完结不再续聊时调用 `close` 释放页签。附件与下载路径限工作目录、`data/` 或系统临时目录。
 
 ### 2. 淘宝查询与购物车（选品比价 / 核价 / 抓晒图 / 订单）
-- **核心工具**：`taobao_search`、`taobao_specs`、`taobao_detail`、`taobao_shop_search`、`taobao_orders`、`taobao_cart_list`、`taobao_cart_add`、`taobao_cart_remove`、`taobao_review_pictures`（对应 `/api/v1/taobao/*`）。
+- **核心工具**：`taobao_search`、`taobao_specs`、`taobao_detail`、`taobao_shop_search`、`taobao_orders`、`taobao_cart_list`、`taobao_cart_add`、`taobao_cart_remove`、`taobao_review_pictures`、`taobao_clear_risk_lock`（对应 `/api/v1/taobao/*`）。
 - **使用场景举例**：关键词搜商品、按 SKU 核实真实到手价、店内搜、查历史订单、管理购物车、抓取买家实拍晒图并压缩打包交给 Gemini 分析。
 - **注意事项**：
   - **列表价 ≠ 实价**：`search` 仅作初筛，报价或选品前必须调 `taobao_detail` 按指定规格核价。
   - **严格串行、勿关自动化标签页**：操作会在当前已打开的 Chrome 窗口内新建标签页进行真实交互以规避风控，请勿并发请求、手动关闭该标签页或频繁最小化窗口。
   - **写操作红线**：`taobao_cart_add` / `taobao_cart_remove` 仅在用户明确确认目标条目后逐条执行，严禁自动批量操作或代下单。
-  - **风控处理**：遇到滑块或人机验证立即停止，由用户在 Chrome 手动过验证并静置 1–2 分钟后再继续，禁止自动重试。
+  - **风控处理（硬风控锁）**：单轮搜索建议控制在 4–5 次内（含翻页/排序）；遇到滑块或登录跳转返回 `423` 时，桥接层会自动落盘持久化风控锁并拦截后续请求，**严禁自动重试或重跑**，必须等用户在 Chrome 手动过验证并静置 1–2 分钟后，再根据用户指令调用 `taobao_clear_risk_lock`（或 `POST /api/v1/taobao/risk-lock/clear`）解锁。
   - **晒图联动 Gemini**：调用 `taobao_review_pictures(..., download=True, compress=True, pack_zip=True)` 可一键产出压缩后的 `review_pictures.zip`，直接传给 Gemini `task` 模式对比成分表或实物图。
 
 ### 3. BOSS 直聘只读查询（岗位搜集 / JD 获取）
@@ -77,6 +77,7 @@ description: >-
 | **淘宝** | `POST /api/v1/taobao/detail` | `item_id`, `spec_id?`, `labels?` (`list[str]`), `use_default?`, `reviews?` | 真实到手价、库存、店铺 DSR、评论摘要 |
 | **淘宝** | `POST /api/v1/taobao/reviews/pictures` | `item_id`, `download=true`, `compress=true`, `pack_zip=true`, `max_images?` | 晒图清单与压缩包 `review_pictures.zip` 路径 |
 | **淘宝** | `GET /api/v1/taobao/cart` / `POST /api/v1/taobao/cart/add` / `POST /api/v1/taobao/cart/remove` | add: `item_id`, `sku_id?`, `quantity`; remove: `cart_id` | 购物车条目 / 操作结果（写操作须用户确认） |
+| **淘宝** | `POST /api/v1/taobao/risk-lock/clear` | 无 | `cleared`, `risk_lock`（须用户完成滑块/登录验证后调用） |
 | **BOSS** | `GET /api/v1/boss/health` | 无 | `logged_in`, `risk_lock.locked` |
 | **BOSS** | `POST /api/v1/boss/jobs/search` | `keyword`, `city?`, `salary?`, `experience?`, `degree?`, `welfare?`, `active?`, `page?`, `max_scan_pages?` | `items`（含 `job_id`, `security_id`, `lid`） |
 | **BOSS** | `POST /api/v1/boss/jobs/detail` | `job_id`, `security_id?`, `lid?`, `card_only?` | 完整 JD、薪资、公司与 HR 信息 |

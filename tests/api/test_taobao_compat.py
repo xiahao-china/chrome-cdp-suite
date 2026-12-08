@@ -10,7 +10,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 
 from app.core.config import settings
-from app.main import create_app
+from app.tunnel.app import create_app
 
 
 # 验证淘宝兼容层完整协议与 /shutdown 不误杀共享底座

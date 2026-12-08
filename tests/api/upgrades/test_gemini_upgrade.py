@@ -10,13 +10,13 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 
 from app.core.config import settings
-from app.modules.gemini.db import init_db
-from app.modules.gemini.driver import GeminiDriver, Progress, TaskCancelledError
-from app.modules.gemini.schemas import TaskSubmitRequest
-from app.modules.gemini.task_queue import TaskQueue
-from app.modules.gemini.task_runner import TaskRunner
-from app.modules.gemini.task_service import TaskService
-from app.suite_main import create_suite_app
+from app.suite.app import create_suite_app
+from app.suite.modules.gemini.db import init_db
+from app.suite.modules.gemini.driver import GeminiDriver, Progress, TaskCancelledError
+from app.suite.modules.gemini.schemas import TaskSubmitRequest
+from app.suite.modules.gemini.task_queue import TaskQueue
+from app.suite.modules.gemini.task_runner import TaskRunner
+from app.suite.modules.gemini.task_service import TaskService
 from tests.api.upgrades.conftest import StubProgressPage
 
 
@@ -198,8 +198,8 @@ async def test_gemini_upload_dynamic_timeout_and_clear_on_error(tmp_path: Path) 
 
 # 验证停止/发送/上传选择器不再使用全局模糊 aria-label*=，避免误命中侧边栏历史会话“更多选项”按钮
 def test_gemini_input_selectors_scoped_against_sidebar_pollution() -> None:
-    from app.modules.gemini import _js
-    from app.modules.gemini.selectors import SELECTORS
+    from app.suite.modules.gemini import _js
+    from app.suite.modules.gemini.selectors import SELECTORS
 
     for key in ("stop_button", "send_button", "upload_menu_button"):
         for sel in SELECTORS[key]:

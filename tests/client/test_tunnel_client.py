@@ -5,9 +5,9 @@ from __future__ import annotations
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from app.client.tunnel_client import TunnelClient, TunnelClientError
 from app.core.config import settings
-from app.main import create_app
+from app.suite.client.tunnel_client import TunnelClient, TunnelClientError
+from app.tunnel.app import create_app
 
 
 # 验证 TunnelClient 通过本地 HTTP 复用在线底座并调用核心原语
@@ -56,7 +56,7 @@ async def test_tunnel_client_auto_starts_when_offline(monkeypatch: pytest.Monkey
         spawned_cmds.append(list(cmd))
         return _DummyProc()
 
-    monkeypatch.setattr("app.client.tunnel_client.subprocess.Popen", _fake_popen)
+    monkeypatch.setattr("app.suite.client.tunnel_client.subprocess.Popen", _fake_popen)
 
     client = TunnelClient(
         base_url="http://127.0.0.1:19000",

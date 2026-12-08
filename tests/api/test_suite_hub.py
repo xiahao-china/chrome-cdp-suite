@@ -15,11 +15,11 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 
 from app import launcher
-from app.client.tunnel_client import TunnelClient
 from app.core.config import Settings, settings
 from app.core.instance_marker import RunningInstance
-from app.suite_main import create_suite_app
-from app.suite_mcp import SUITE_TOOL_NAMES
+from app.suite.app import create_suite_app
+from app.suite.client.tunnel_client import TunnelClient
+from app.suite.mcp import SUITE_TOOL_NAMES
 
 
 # 验证三合一中枢完整装配 Gemini / BOSS / 淘宝 / Debug 服务与全部 21 个 MCP 工具
@@ -127,7 +127,7 @@ async def test_suite_hub_lifespan_routes_and_21_mcp_tools(
     async with app.router.lifespan_context(app):
         tools = await app.state.mcp.list_tools()
         assert {t.name for t in tools} == set(SUITE_TOOL_NAMES)
-        assert len(SUITE_TOOL_NAMES) == 22
+        assert len(SUITE_TOOL_NAMES) == 23
 
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://127.0.0.1:19100") as client:
@@ -240,7 +240,7 @@ async def test_gemini_session_history_and_close_contract(
 ) -> None:
     from types import SimpleNamespace
 
-    from app.modules.gemini.schemas import SessionActionResponse, SessionInfo
+    from app.suite.modules.gemini.schemas import SessionActionResponse, SessionInfo
 
     monkeypatch.setattr(settings, "api_token", None)
     monkeypatch.setattr(settings, "data_dir", str(tmp_path / "data"))
