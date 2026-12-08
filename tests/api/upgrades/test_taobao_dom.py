@@ -153,3 +153,22 @@ async def test_taobao_dom_service_ui_operations(tmp_path: Path) -> None:
     assert c_res["data"]["clicked"] is True
     assert any(a.get("type") == "click" for call in calls for a in call)
     await mock_http.aclose()
+
+
+# 验证加购脚本兼容 div/span 按钮且 MCP 工具层将 HTTPException 透传为 ToolError
+async def test_taobao_add_bag_selector_and_mcp_tool_error() -> None:
+    import pytest
+    from fastapi import HTTPException
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    from app.mcp.server import call_http_tool
+    from app.modules.taobao.dom_trade import _ADD_BAG_JS
+
+    assert "div, span" in _ADD_BAG_JS
+    assert "加入购物车" in _ADD_BAG_JS
+
+    async def _fail():
+        raise HTTPException(status_code=422, detail="未找到加购按钮")
+
+    with pytest.raises(ToolError, match="HTTP 422: 未找到加购按钮"):
+        await call_http_tool(_fail())

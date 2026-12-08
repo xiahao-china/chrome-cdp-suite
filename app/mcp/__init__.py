@@ -16,6 +16,7 @@ from app.mcp.tools_taobao import register_taobao_tools
 from app.mcp.tools_tunnel import register_tunnel_tools
 
 
+# 组装 19100 三合一统一 MCPServer 并注册全部 22 个业务与调试工具
 def build_suite_mcp(services: SuiteMcpServices | None = None) -> MCPServer:
     svc = services if services is not None else SuiteMcpServices()
     server = MCPServer(name="chrome-cdp-suite", instructions=INSTRUCTIONS)

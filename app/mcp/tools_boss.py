@@ -10,6 +10,7 @@ from app.mcp.server import SuiteMcpServices, call_http_tool, require_svc
 from app.modules.boss.schemas import JobDetailRequest, JobSearchRequest
 
 
+# 向 MCPServer 注册 BOSS 直聘只读状态、搜索、详情与清锁 4 个工具
 def register_boss_tools(server: MCPServer, svc: SuiteMcpServices) -> None:
     @server.tool()
     async def boss_get_status() -> dict[str, Any]:

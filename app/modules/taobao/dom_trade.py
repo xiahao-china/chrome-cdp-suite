@@ -39,11 +39,30 @@ _QTY_PLUS_JS = (
 )
 
 _ADD_BAG_JS = (
-    "() => { const btns = Array.from("
-    "document.querySelectorAll('button, a, div[role=\"button\"]')); "
-    "const add = btns.find((el) => /加入购物车/.test((el.textContent || '').trim())); "
-    "if (!add) return false; add.scrollIntoView({block:'center'}); "
-    "add.click(); return true; }"
+    "() => { "
+    "const clean = (s) => String(s || '').replace(/\\s+/g, '').trim(); "
+    "const isVis = (el) => { "
+    "  if (!el) return false; "
+    "  const r = el.getBoundingClientRect(); "
+    "  const st = getComputedStyle(el); "
+    "  return r.width > 10 && r.height > 10 "
+    "    && st.display !== 'none' && st.visibility !== 'hidden'; "
+    "}; "
+    "const cands = Array.from(document.querySelectorAll("
+    "  'button, a, [role=\"button\"], [class*=\"addCart\"], [class*=\"add-cart\"], "
+    "   [class*=\"addBag\"], [class*=\"AddCart\"], div, span'"
+    ")).filter((el) => /^(加入购物车|加购物车|加入购物袋)$/.test("
+    "  clean(el.innerText || el.textContent)) && isVis(el)); "
+    "cands.sort((a, b) => { "
+    "  const ra = a.getBoundingClientRect(); const rb = b.getBoundingClientRect(); "
+    "  return (ra.width * ra.height) - (rb.width * rb.height); "
+    "}); "
+    "const hit = cands[0]; if (!hit) return false; "
+    "const btn = hit.closest("
+    "  'button, a, [role=\"button\"], [class*=\"Btn\"], [class*=\"btn\"], "
+    "   [class*=\"Button\"], [class*=\"button\"]'"
+    ") || hit; "
+    "btn.scrollIntoView({block:'center'}); btn.click(); return true; }"
 )
 
 _CONFIRM_DEL_JS = (

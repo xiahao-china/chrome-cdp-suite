@@ -9,6 +9,7 @@ from mcp.server.mcpserver import MCPServer
 from app.mcp.server import SuiteMcpServices, require_svc
 
 
+# 向 MCPServer 注册 19000 底座诊断、列页签、刷新命名空间与探活 4 个工具
 def register_tunnel_tools(server: MCPServer, svc: SuiteMcpServices) -> None:
     @server.tool()
     async def tunnel_debug_overview(error_limit: int = 30) -> dict[str, Any]:

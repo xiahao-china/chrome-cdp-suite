@@ -20,6 +20,7 @@ from app.modules.gemini.schemas import (
 )
 
 
+# 向 MCPServer 注册 Gemini 任务提交、状态、结果与会话管理 4 个工具
 def register_gemini_tools(server: MCPServer, svc: SuiteMcpServices) -> None:
     @server.tool()
     async def gemini_submit_task(
@@ -75,6 +76,7 @@ def register_gemini_tools(server: MCPServer, svc: SuiteMcpServices) -> None:
         """管理 Gemini 对话会话：create/list/attach/history/close/cleanup。"""
         sess_svc = require_svc(svc.gemini_session, "gemini_session_service")
 
+        # 按 action 分发执行 Gemini 会话创建/列举/绑定/历史/关闭/清理
         async def _dispatch() -> dict[str, Any]:
             if action == "create":
                 info = await sess_svc.create(

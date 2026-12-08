@@ -15,6 +15,7 @@ from app.modules.boss.risk import is_zhipin_url
 _JOB_DETAIL_URL_RE = re.compile(r"/job_detail/([A-Za-z0-9_~-]+)\.html")
 
 
+# 从字典中安全提取标量字段并转为字符串
 def field_text(data: Any, key: str, default: str = "") -> str:
     value = data.get(key) if isinstance(data, dict) else None
     if value is None or isinstance(value, (dict, list, tuple)):
@@ -24,6 +25,7 @@ def field_text(data: Any, key: str, default: str = "") -> str:
     return value if isinstance(value, str) else safe_text(value)
 
 
+# 从字典中安全提取非空字符串列表字段
 def field_str_list(data: Any, key: str) -> list[str]:
     value = data.get(key) if isinstance(data, dict) else None
     if not isinstance(value, list):
@@ -31,11 +33,13 @@ def field_str_list(data: Any, key: str) -> list[str]:
     return [item.strip() for item in value if isinstance(item, str) and item.strip()]
 
 
+# 从字典中安全提取嵌套字典字段
 def field_dict(data: Any, key: str) -> dict[str, Any]:
     value = data.get(key) if isinstance(data, dict) else None
     return value if isinstance(value, dict) else {}
 
 
+# 过滤非标量与非有限浮点，仅保留 int/str 或 None
 def scalar_or_none(value: Any) -> int | str | None:
     if value is None or isinstance(value, (dict, list, tuple, bool)):
         return None
@@ -46,12 +50,14 @@ def scalar_or_none(value: Any) -> int | str | None:
     return safe_text(value) or None
 
 
+# 根据 encryptJobId 拼接 BOSS 公开职位详情页 URL
 def job_public_url(encrypt_job_id: str) -> str:
     if not encrypt_job_id:
         return ""
     return f"{BASE_URL}/job_detail/{encrypt_job_id}.html"
 
 
+# 从 BOSS 职位详情 URL 解析提取 encrypt_job_id 与 query 参数
 def parse_job_url(job_url: str) -> dict[str, str]:
     if not is_zhipin_url(job_url):
         raise ValueError("仅支持 zhipin.com 域名下的职位详情 URL")
@@ -70,6 +76,7 @@ def parse_job_url(job_url: str) -> dict[str, str]:
     }
 
 
+# 表示解析归一化后的单条 BOSS 职位摘要数据结构
 @dataclass
 class ParsedJobItem:
     job_id: str
@@ -100,6 +107,7 @@ class ParsedJobItem:
     least_month: str = ""
     matched_welfare: list[str] = field(default_factory=list)
 
+    # 将 BOSS 列表接口原始 JSON 字典解析为 ParsedJobItem
     @classmethod
     def from_api(cls, raw: dict[str, Any]) -> ParsedJobItem:
         if not isinstance(raw, dict):
@@ -138,6 +146,7 @@ class ParsedJobItem:
         )
 
 
+# 解析 BOSS detail.json 接口返回的完整职位 JD 详情
 def parse_job_detail_payload(
     zp_data: dict[str, Any], *, fallback_security_id: str = ""
 ) -> dict[str, Any] | None:
@@ -190,6 +199,7 @@ def parse_job_detail_payload(
     }
 
 
+# 解析 BOSS card.json 卡片接口返回的职位详情数据
 def parse_job_card_payload(
     zp_data: dict[str, Any], *, fallback_security_id: str = "", fallback_job_id: str = ""
 ) -> dict[str, Any] | None:

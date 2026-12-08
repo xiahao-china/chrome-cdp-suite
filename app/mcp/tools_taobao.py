@@ -9,6 +9,7 @@ from mcp.server.mcpserver import MCPServer
 from app.mcp.server import SuiteMcpServices, call_http_tool, require_svc
 
 
+# 向 MCPServer 注册淘宝健康、搜索、SKU、详情、订单、购物车与晒图 10 个工具
 def register_taobao_tools(server: MCPServer, svc: SuiteMcpServices) -> None:
     @server.tool()
     async def taobao_health() -> dict[str, Any]:

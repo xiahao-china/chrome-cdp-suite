@@ -184,6 +184,7 @@ async def connect_cdp(
 
 # 在当前已打开的 Chrome 窗口中创建新标签页（不再新建独立窗口）
 def make_page_factory(engine: Any, pool: NamespacePool):
+    # 在当前活跃 Chrome 窗口中新建标签页并登记到自动化页列表
     async def _factory(ctx: Any) -> Any:
         engine._automation_pages = [
             p for p in engine._automation_pages if not getattr(p, "is_closed", lambda: True)()

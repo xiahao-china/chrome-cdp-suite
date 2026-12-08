@@ -42,11 +42,13 @@ class RiskLock:
 
 # 本地风控阻断异常：命中既有风控锁或新触发风控时抛出，阻止继续请求
 class RiskLockActiveError(RuntimeError):
+    # 初始化风控锁激活异常并携带锁详情与请求发送标志
     def __init__(self, message: str, *, lock: RiskLock, request_sent: bool = False) -> None:
         self.lock = lock
         self.request_sent = request_sent
         super().__init__(message)
 
+    # 将风控锁异常转换为结构化 HTTP 诊断详情字典
     def to_detail(self) -> dict[str, Any]:
         return {
             "error_code": "RISK_LOCK_ACTIVE",
@@ -85,6 +87,7 @@ def stoken_hash_from_cookies(cookies: Any) -> str:
     return ABSENT_STOKEN
 
 
+# 将原始时间戳安全解析为有限浮点数（非法值归零）
 def _finite_timestamp(raw: Any) -> float:
     try:
         parsed = float(raw or 0)
@@ -93,10 +96,12 @@ def _finite_timestamp(raw: Any) -> float:
     return parsed if math.isfinite(parsed) and 0 <= parsed <= _MAX_TIMESTAMP else 0.0
 
 
+# 返回主本地风控锁文件路径
 def lock_path(data_dir: Path) -> Path:
     return data_dir / LOCK_FILENAME
 
 
+# 返回主路径与备用目录路径构成的双保险风控锁路径对
 def lock_paths(data_dir: Path) -> tuple[Path, Path]:
     return (lock_path(data_dir), data_dir / FALLBACK_LOCK_DIR / LOCK_FILENAME)
 
@@ -120,6 +125,7 @@ def write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
         raise
 
 
+# 查询风控锁文件的底层 stat mode（用于识别符号链接等异常）
 def _lock_path_mode(path: Path) -> int | None:
     try:
         mode = path.lstat().st_mode
@@ -133,6 +139,7 @@ def _lock_path_mode(path: Path) -> int | None:
     return mode
 
 
+# 构造损坏风控锁的保守锁定对象，防止绕过风控保护
 def _corrupt_lock() -> RiskLock:
     return RiskLock(
         reason="CORRUPT_RISK_LOCK",
@@ -144,6 +151,7 @@ def _corrupt_lock() -> RiskLock:
     )
 
 
+# 读取并反序列化磁盘上的风控锁 JSON 文件
 def _read_lock_file(path: Path) -> RiskLock:
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))

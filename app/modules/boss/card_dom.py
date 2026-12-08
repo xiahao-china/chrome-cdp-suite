@@ -10,6 +10,7 @@ from app.modules.boss.protocol import detect_risk_page
 
 # 平台非风控业务错误异常（如限流 code 9 或定位失败）
 class BossApiError(RuntimeError):
+    # 初始化 BOSS 平台响应异常并记录平台错误码与限流标志
     def __init__(
         self, message: str, *, code: int | None = None, rate_limited: bool = False
     ) -> None:

@@ -20,6 +20,7 @@ from app.modules.gemini.models import (
 from app.modules.gemini.selectors import SELECTORS
 
 
+# 执行前端脚本采样 Gemini 页面当前的生成状态与计数
 async def poll_progress(page: Any) -> Progress:
     data = await page.evaluate(_js.POLL_PROGRESS_JS, SELECTORS)
     raw_after = data.get("hasResponseAfterLastUser")
@@ -37,6 +38,7 @@ async def poll_progress(page: Any) -> Progress:
     )
 
 
+# 依据回复数、文本变化与节点结构判断是否产生了新回复
 def has_new_response(
     progress: Progress,
     *,
@@ -67,6 +69,7 @@ def has_new_response(
     )
 
 
+# 检测到取消事件时尝试点击停止生成按钮并抛出 TaskCancelledError
 async def _abort_if_cancelled(page: Any, cancel_event: asyncio.Event | None) -> None:
     if cancel_event is not None and cancel_event.is_set():
         with suppress(Exception):
@@ -74,6 +77,7 @@ async def _abort_if_cancelled(page: Any, cancel_event: asyncio.Event | None) -> 
         raise TaskCancelledError("任务已被手动取消")
 
 
+# 轮询等待 Gemini 生成完毕，兼顾无响应超时、防抖稳定与取消中断
 async def wait_until_done(
     page: Any,
     poll_interval: float,
@@ -157,6 +161,7 @@ async def wait_until_done(
             await _abort_if_cancelled(page, cancel_event)
 
 
+# 从最新一条模型回复中提取全部代码块（语言与代码正文）
 async def extract_code(page: Any) -> list[dict]:
     data = await page.evaluate(_js.EXTRACT_CODE_JS, SELECTORS)
     if not data or not data.get("hasResponse"):
@@ -164,6 +169,7 @@ async def extract_code(page: Any) -> list[dict]:
     return list(data.get("blocks") or [])
 
 
+# 从最新一条模型回复中提取还原后的 Markdown 正文
 async def extract_markdown(page: Any) -> str:
     data = await page.evaluate(_js.EXTRACT_MARKDOWN_JS, SELECTORS)
     if not data or not data.get("hasResponse"):
@@ -171,6 +177,7 @@ async def extract_markdown(page: Any) -> str:
     return str(data.get("markdown") or "")
 
 
+# 提取当前对话页完整的多轮问答记录列表
 async def extract_conversation(page: Any) -> list[ConversationTurn]:
     raw = await page.evaluate(_js.EXTRACT_CONVERSATION_JS, SELECTORS)
     return [
@@ -184,6 +191,7 @@ async def extract_conversation(page: Any) -> list[ConversationTurn]:
     ]
 
 
+# 扫描最新回复中的文件卡片，返回可下载文件元数据列表
 async def list_generated_files(page: Any) -> list[GeneratedFile]:
     raw = await page.evaluate(_js.LIST_GENERATED_FILES_JS, SELECTORS)
     return [
@@ -192,6 +200,7 @@ async def list_generated_files(page: Any) -> list[GeneratedFile]:
     ]
 
 
+# 过滤文件名中的操作系统保留字符并生成安全落盘文件名
 def safe_download_filename(raw_name: str | None, file_type: str, fallback_idx: int) -> str:
     base = Path(raw_name or "").name.strip()
     for ch in '<>:"/\\|?*':
@@ -205,6 +214,7 @@ def safe_download_filename(raw_name: str | None, file_type: str, fallback_idx: i
     return base
 
 
+# 依次触发并下载最新回复中生成的全部文件到指定目录
 async def download_generated_files(
     page: Any, dest_dir: Path | str, timeout: float = 60.0
 ) -> list[GeneratedFile]:

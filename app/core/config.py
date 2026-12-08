@@ -149,26 +149,32 @@ class Settings(BaseSettings):
     def db_path(self) -> str:
         return self.gemini_db_path
 
+    # 向后兼容别名：返回 Gemini 默认模型档位
     @property
     def default_model_tier(self) -> str:
         return self.gemini_default_model_tier
 
+    # 向后兼容别名：返回 Gemini 最大并发任务数
     @property
     def max_concurrent_tasks(self) -> int:
         return self.gemini_max_concurrent_tasks
 
+    # 向后兼容别名：返回 Gemini 轮询间隔秒数
     @property
     def poll_interval(self) -> float:
         return self.gemini_poll_interval
 
+    # 向后兼容别名：返回 Gemini 普通任务超时秒数
     @property
     def task_timeout(self) -> float:
         return self.gemini_task_timeout
 
+    # 向后兼容别名：返回 Gemini 任务模式超时秒数
     @property
     def task_mode_timeout(self) -> float:
         return self.gemini_task_mode_timeout
 
+    # 向后兼容别名：返回 Gemini 闲置会话清理分钟数
     @property
     def idle_session_minutes(self) -> float:
         return self.gemini_idle_session_minutes

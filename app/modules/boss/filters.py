@@ -20,6 +20,7 @@ from app.modules.boss.protocol_data.endpoints import (
 )
 
 
+# 将标量值安全转换为去首尾空白的字符串
 def safe_text(value: Any) -> str:
     if (
         isinstance(value, int)
@@ -33,6 +34,7 @@ def safe_text(value: Any) -> str:
         return ""
 
 
+# 将城市中文名或数字码解析为 BOSS 城市编码与规范名
 def resolve_city_code(city: str | None) -> tuple[str | None, str | None]:
     if not city or not city.strip():
         return None, None
@@ -52,6 +54,7 @@ def resolve_city_code(city: str | None) -> tuple[str | None, str | None]:
     return code, normalized
 
 
+# 将薪资/经验/学历等筛选项中文名映射为 BOSS 协议数字码
 def resolve_lookup_codes(
     value: str | None, lookup: Mapping[str, str], label: str
 ) -> str | None:
@@ -76,6 +79,7 @@ def resolve_lookup_codes(
     return ",".join(codes) if codes else None
 
 
+# 归一化用户传入的 HR 活跃度筛选等级标识
 def resolve_active_level(value: str | None) -> str | None:
     if value is None:
         return None
@@ -91,6 +95,7 @@ def resolve_active_level(value: str | None) -> str | None:
     return mapped
 
 
+# 将接口返回的 bossOnline 原始字段归一化为布尔值
 def is_boss_online(value: Any) -> bool:
     if isinstance(value, bool):
         return value
@@ -101,6 +106,7 @@ def is_boss_online(value: Any) -> bool:
     return False
 
 
+# 依据列表项在线态与活跃描述判断职位是否通过活跃度筛选
 def evaluate_list_active(raw_item: dict[str, Any], level: str) -> tuple[str, str]:
     if is_boss_online(raw_item.get("bossOnline")):
         return ("pass", "在线")
@@ -116,6 +122,7 @@ def evaluate_list_active(raw_item: dict[str, Any], level: str) -> tuple[str, str
     return ("unknown", "")
 
 
+# 清洗并去重用户传入的多福利筛选关键词列表
 def normalize_welfare_terms(welfare: list[str] | str | None) -> list[str]:
     if welfare is None:
         return []
@@ -129,6 +136,7 @@ def normalize_welfare_terms(welfare: list[str] | str | None) -> list[str]:
     return terms
 
 
+# 校验职位福利与标签是否同时满足全部本地福利筛选词（AND）
 def match_welfare_all(
     terms: list[str],
     welfare_list: list[str],
@@ -151,6 +159,7 @@ def match_welfare_all(
     return matched
 
 
+# 根据原始 jobType 字段识别是否为实习岗位
 def employment_type_from_raw(raw_job_type: Any) -> str:
     if safe_text(raw_job_type) == str(BOSS_INTERNSHIP_RESPONSE_JOB_TYPE):
         return "实习"

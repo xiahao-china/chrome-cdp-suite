@@ -30,6 +30,7 @@ from app.core.process_win import (
 )
 
 
+# 解析指定角色的 PID 标记文件路径与日志文件路径
 def resolve_runtime_paths(
     data_dir: str | Path,
     *,
@@ -40,6 +41,7 @@ def resolve_runtime_paths(
     return base / marker_name, base / log_name
 
 
+# 原子写入当前运行进程的 PID 标记 JSON 文件
 def write_pid_marker(
     marker_path: Path,
     *,
@@ -71,6 +73,7 @@ def write_pid_marker(
     tmp_path.replace(marker_path)
 
 
+# 删除 PID 标记文件（指定 expected_pid 时仅在匹配时删除）
 def remove_pid_marker(marker_path: Path, *, expected_pid: int | None = None) -> None:
     if not marker_path.is_file():
         return
@@ -87,6 +90,7 @@ def remove_pid_marker(marker_path: Path, *, expected_pid: int | None = None) -> 
         pass
 
 
+# 读取并校验 PID 标记文件，过滤已退出或属于自身的进程
 def read_valid_pid_marker(
     marker_path: Path,
     *,
@@ -141,6 +145,7 @@ def read_valid_pid_marker(
     )
 
 
+# 查找当前正在运行的单个指定角色实例（优先 PID 文件，兜底进程扫描）
 def find_existing_instance(
     marker_path: Path,
     *,
@@ -170,6 +175,7 @@ def find_existing_instance(
     return scanned[0] if scanned else None
 
 
+# 查找当前所有存活的指定角色实例列表（用于停机全清）
 def find_all_running_instances(
     marker_path: Path,
     *,

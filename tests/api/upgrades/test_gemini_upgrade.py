@@ -194,3 +194,23 @@ async def test_gemini_upload_dynamic_timeout_and_clear_on_error(tmp_path: Path) 
     with pytest.raises(Exception, match="文件过大"):
         await drv.upload_attachments([sample])
     assert page.cleared is True
+
+
+# 验证停止/发送/上传选择器不再使用全局模糊 aria-label*=，避免误命中侧边栏历史会话“更多选项”按钮
+def test_gemini_input_selectors_scoped_against_sidebar_pollution() -> None:
+    from app.modules.gemini import _js
+    from app.modules.gemini.selectors import SELECTORS
+
+    for key in ("stop_button", "send_button", "upload_menu_button"):
+        for sel in SELECTORS[key]:
+            if 'aria-label*=' in sel:
+                assert (
+                    ".input-area-container" in sel or "input-area-v2" in sel
+                ), f"{key} 包含未限定作用域的全局模糊选择器: {sel}"
+
+    assert "bard-sidenav" in _js.POLL_PROGRESS_JS
+    assert "更多选项" in _js.POLL_PROGRESS_JS
+    assert "more options" in _js.POLL_PROGRESS_JS
+    assert "正在深入思考" in _js.POLL_PROGRESS_JS
+    assert "message-actions" in _js.POLL_PROGRESS_JS
+    assert "thinkingPending" in _js.POLL_PROGRESS_JS

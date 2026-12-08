@@ -59,6 +59,7 @@ class TaobaoDomService:
         self.tunnel_client = tunnel_client
         self.runtime_dir = (runtime_dir or (Path("data") / "taobao_runtime")).resolve()
 
+    # 校验并返回已注入的 TunnelClient，未初始化时返回 503
     def _require_client(self) -> TunnelClient:
         if self.tunnel_client is None:
             raise HTTPException(
@@ -66,6 +67,7 @@ class TaobaoDomService:
             )
         return self.tunnel_client
 
+    # 统一封装对 taobao:main 页签的批量 DOM 交互与被动抓包调用
     async def _run_ui(
         self,
         actions: list[dict[str, Any]],

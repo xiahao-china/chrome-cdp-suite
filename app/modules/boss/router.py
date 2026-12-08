@@ -19,6 +19,7 @@ from app.modules.boss.schemas import (
 router = APIRouter(prefix="/boss", tags=["BOSS"])
 
 
+# 从 app.state 获取已初始化的 BOSS 服务实例，未就绪时返回 503
 def _require_boss_service(request: Request):
     from fastapi import HTTPException
 

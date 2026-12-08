@@ -23,6 +23,7 @@ logger = logging.getLogger(__name__)
 _CDP_DOWNLOAD_LOCK = asyncio.Lock()
 
 
+# 记录单次 CDP 下载事件的 GUID、文件名与完成状态
 @dataclass
 class _CdpDownloadEvent:
     guid: str
@@ -75,6 +76,7 @@ async def reset_cdp_download_behavior(target: Any) -> None:
 
 # 作用域隔离的 CDP 下载会话：下载前定向到专属临时目录，退出时强制恢复默认下载行为
 class ScopedCdpDownloadSession:
+    # 初始化作用域化 CDP 下载会话与轮询间隔
     def __init__(self, page: Any, *, poll_interval: float = 0.15) -> None:
         self._page = page
         self._poll_interval = poll_interval
@@ -86,14 +88,17 @@ class ScopedCdpDownloadSession:
         self._file_started_at: float = 0.0
         self._pre_existing_staging_names: set[str] = set()
 
+    # 返回当前 CDP 下载拦截通道是否已激活
     @property
     def cdp_active(self) -> bool:
         return self._cdp_active
 
+    # 返回当前单文件下载开始的 Unix 时间戳
     @property
     def file_started_at(self) -> float:
         return self._file_started_at
 
+    # 进入下载上下文：加锁、建临时暂存目录并启用 CDP 下载拦截
     async def __aenter__(self) -> ScopedCdpDownloadSession:
         await _CDP_DOWNLOAD_LOCK.acquire()
         try:
@@ -125,12 +130,14 @@ class ScopedCdpDownloadSession:
             _CDP_DOWNLOAD_LOCK.release()
             raise
 
+    # 退出下载上下文：恢复默认下载行为、清理暂存目录并释放锁
     async def __aexit__(self, _exc_type, _exc, _tb) -> None:
         try:
             await self._cleanup()
         finally:
             _CDP_DOWNLOAD_LOCK.release()
 
+    # 卸载 CDP 监听、恢复浏览器下载配置并删除临时暂存目录
     async def _cleanup(self) -> None:
         if self._cdp is not None:
             if self._cdp_active:
@@ -144,6 +151,7 @@ class ScopedCdpDownloadSession:
             shutil.rmtree(self._staging_dir, ignore_errors=True)
             self._staging_dir = None
 
+    # 处理 Browser.downloadWillBegin 事件并登记下载元数据
     def _on_download_will_begin(self, params: dict[str, Any]) -> None:
         guid = str(params.get("guid") or "").strip()
         if guid:
@@ -153,6 +161,7 @@ class ScopedCdpDownloadSession:
                 suggested_filename=str(params.get("suggestedFilename") or ""),
             )
 
+    # 处理 Browser.downloadProgress 事件并更新完成/取消状态
     def _on_download_progress(self, params: dict[str, Any]) -> None:
         guid = str(params.get("guid") or "").strip()
         if not guid:
@@ -166,6 +175,7 @@ class ScopedCdpDownloadSession:
         if ev.state in ("completed", "canceled"):
             ev.done_event.set()
 
+    # 记录单个文件点击下载前的暂存目录基线快照
     def begin_file(self) -> None:
         self._file_started_at = time.time()
         self._pre_existing_staging_names = set()
@@ -173,6 +183,7 @@ class ScopedCdpDownloadSession:
             with suppress(OSError):
                 self._pre_existing_staging_names = {p.name for p in self._staging_dir.iterdir()}
 
+    # 为 Playwright Download 对象匹配对应的未消费 CDP 下载事件
     def match_event(self, dl: Any) -> _CdpDownloadEvent | None:
         unconsumed = [
             ev for guid, ev in self._events_by_guid.items() if guid not in self._consumed_guids
@@ -189,6 +200,7 @@ class ScopedCdpDownloadSession:
                 return ev
         return unconsumed[-1]
 
+    # 轮询等待 CDP 暂存目录出现完整落盘文件并返回路径与大小
     async def wait_staged_file(
         self, dl: Any, *, timeout: float
     ) -> tuple[Path | None, str | None, int | None]:

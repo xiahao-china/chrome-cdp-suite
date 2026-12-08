@@ -19,6 +19,7 @@ PROCESS_COMMAND_LINE_INFORMATION = 60
 STATUS_INFO_LENGTH_MISMATCH = 0xC0000004
 
 
+# Win32 FILETIME 结构体，用于读取进程创建时间
 class _FILETIME(ctypes.Structure):
     _fields_ = [
         ("dwLowDateTime", wintypes.DWORD),
@@ -26,6 +27,7 @@ class _FILETIME(ctypes.Structure):
     ]
 
 
+# Win32 PROCESSENTRY32W 结构体，用于进程快照枚举
 class _PROCESSENTRY32W(ctypes.Structure):
     _fields_ = [
         ("dwSize", wintypes.DWORD),
@@ -41,6 +43,7 @@ class _PROCESSENTRY32W(ctypes.Structure):
     ]
 
 
+# Win32 UNICODE_STRING 结构体，用于解析 PEB 命令行
 class _UNICODE_STRING(ctypes.Structure):
     _fields_ = [
         ("Length", ctypes.c_ushort),

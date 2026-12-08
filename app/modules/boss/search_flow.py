@@ -28,6 +28,7 @@ from app.modules.boss.protocol import (
 from app.modules.boss.schemas import JobSearchRequest, JobSearchResponse, JobSummaryItem
 
 
+# 将内部 ParsedJobItem 转换为对外响应模型 JobSummaryItem
 def _to_summary_item(parsed: ParsedJobItem) -> JobSummaryItem:
     return JobSummaryItem(
         job_id=parsed.job_id,

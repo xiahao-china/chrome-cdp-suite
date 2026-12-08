@@ -9,6 +9,7 @@ from typing import Any
 
 from fastapi import HTTPException
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 
 from app.core.config import settings
 from app.core.security import mcp_transport_security
@@ -72,13 +73,13 @@ def require_svc(svc: Any, name: str) -> Any:
     return svc
 
 
-# 将业务层抛出的 FastAPI HTTPException 统一转化为 MCP 规范可识别的 ValueError
+# 将业务层抛出的 FastAPI HTTPException 统一转化为 MCP 规范可识别的 ToolError（保留完整错误详情）
 async def call_http_tool(coro: Awaitable[Any]) -> Any:
-    """将业务层的 HTTPException 统一转化为 MCP 工具标准 ValueError。"""
+    """将业务层的 HTTPException 统一转化为 MCP ToolError，透传状态码与错误说明。"""
     try:
         return await coro
     except HTTPException as exc:
-        raise ValueError(f"HTTP {exc.status_code}: {exc.detail}") from exc
+        raise ToolError(f"HTTP {exc.status_code}: {exc.detail}") from exc
 
 
 # 构建挂载于 /mcp 的 Streamable HTTP ASGI 应用（附加本机 DNS 重绑定防护）

@@ -17,6 +17,7 @@ from app.modules.boss.protocol_data.endpoints import (
 )
 
 
+# 判断给定 URL 是否属于合法的 zhipin.com 域名
 def is_zhipin_url(url: str | None) -> bool:
     if not isinstance(url, str) or not url:
         return False
@@ -30,6 +31,7 @@ def is_zhipin_url(url: str | None) -> bool:
     return host == "zhipin.com" or host.endswith(".zhipin.com")
 
 
+# 校验目标 URL 为允许访问的只读 BOSS 站点地址
 def ensure_read_only_url(url: str) -> None:
     parts = urlsplit(url)
     host = (parts.hostname or "").rstrip(".").lower()
@@ -39,10 +41,12 @@ def ensure_read_only_url(url: str) -> None:
         raise ValueError(f"拒绝访问非只读白名单接口: {parts.path!r}")
 
 
+# 判断 BOSS 平台接口返回的 code 是否代表成功（0）
 def is_platform_success_code(value: Any) -> bool:
     return (type(value) is int and value == CODE_SUCCESS) or value == "0"
 
 
+# 识别并归一化平台返回的已知风控错误码
 def normalize_risk_code(value: Any) -> int | None:
     if isinstance(value, bool):
         return None
@@ -55,6 +59,7 @@ def normalize_risk_code(value: Any) -> int | None:
     return None
 
 
+# 从 BOSS 响应字典中提取可读错误消息文本
 def response_message(response: Any) -> str:
     if not isinstance(response, dict):
         return ""
@@ -65,6 +70,7 @@ def response_message(response: Any) -> str:
     return ""
 
 
+# 检测页面 URL、类型或正文是否命中验证页/风控拦截页
 def detect_risk_page(
     *, url: str = "", content_type: str = "", body: str = ""
 ) -> dict[str, Any] | None:
@@ -133,6 +139,7 @@ def detect_risk_page(
     return None
 
 
+# 检测 BOSS 接口 JSON 响应是否包含风控码或安全拦截标记
 def detect_risk_response(response: dict[str, Any]) -> dict[str, Any] | None:
     if not isinstance(response, dict):
         return None

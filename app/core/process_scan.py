@@ -19,6 +19,7 @@ SHADOW_TUNNEL_EXE_NAME = "cdp-tunnel-host.exe"
 _SIBLING_SERVICES = ("gemini-web-bridge", "boss-zhipin-bridge", "taobao-script-search")
 
 
+# 描述一个检测到的运行中服务实例元数据
 @dataclass(slots=True)
 class RunningInstance:
     pid: int
@@ -35,10 +36,12 @@ class RunningInstance:
     exe_sha256: str | None = None
 
 
+# 将路径解析并规范化为操作系统大小写一致的字符串
 def norm_path(path: str | Path) -> str:
     return os.path.normcase(str(Path(path).resolve()))
 
 
+# 判断可执行路径或文件名是否为 Python 解释器
 def is_python_exe(path_or_name: str | None) -> bool:
     if not path_or_name:
         return False
@@ -46,6 +49,7 @@ def is_python_exe(path_or_name: str | None) -> bool:
     return name in _PYTHON_EXE_NAMES or name.startswith("python3.")
 
 
+# 判断命令行是否属于 --status / --stop 等短命控制子命令
 def _is_control_cli_cmdline(cmdline: str | None) -> bool:
     if not cmdline:
         return False
@@ -53,6 +57,7 @@ def _is_control_cli_cmdline(cmdline: str | None) -> bool:
     return any(tok in {"--status", "--stop", "-h", "--help"} for tok in tokens)
 
 
+# 判断开发态 Python 命令行是否匹配本隧道/中枢服务
 def _is_matching_dev_cmdline(
     cmdline: str | None, *, service_hint: str = "chrome-cdp-tunnel"
 ) -> bool:
@@ -76,6 +81,7 @@ def _is_matching_dev_cmdline(
     )
 
 
+# 校验进程命令行与可执行名是否匹配目标角色（tunnel / suite）
 def _matches_role(cmdline: str | None, role: str | None, *, exe_name: str = "") -> bool:
     if role is None:
         return True
@@ -89,6 +95,7 @@ def _matches_role(cmdline: str | None, role: str | None, *, exe_name: str = "") 
     return True
 
 
+# 收集打包态主程序与影子 exe 对应的候选路径与文件名集合
 def _frozen_candidate_paths(current_exe: Path) -> tuple[set[str], set[str]]:
     resolved = current_exe.resolve()
     paths = {resolved}
@@ -100,6 +107,7 @@ def _frozen_candidate_paths(current_exe: Path) -> tuple[set[str], set[str]]:
     return {p.name.lower() for p in paths}, {norm_path(p) for p in paths}
 
 
+# 通过枚举本机进程表扫描正在运行的本服务实例
 def find_running_by_process_scan(
     *,
     frozen: bool,
@@ -156,6 +164,7 @@ def find_running_by_process_scan(
     return matches
 
 
+# 收集当前进程及其父进程链 PID，防止查重或停机时误伤自身
 def collect_self_process_chain(
     *,
     frozen: bool | None = None,

@@ -14,6 +14,7 @@ import httpx
 
 # 隧道客户端调用异常（携带 HTTP 状态码与结构化错误详情）
 class TunnelClientError(RuntimeError):
+    # 初始化隧道客户端异常并记录 HTTP 状态码与错误详情
     def __init__(
         self,
         message: str,
@@ -87,6 +88,7 @@ def compact_payload(base: dict[str, Any], **optional: Any) -> dict[str, Any]:
 class TunnelClientOpsMixin:
     timeout: float
 
+    # 供子类实现的底层 HTTP 请求抽象方法
     async def _request(
         self,
         method: str,
@@ -98,6 +100,7 @@ class TunnelClientOpsMixin:
     ) -> dict[str, Any]:
         raise NotImplementedError
 
+    # 通过 19000 底座在目标页面执行同域 xhr 或临时 page 抓取
     async def fetch(
         self,
         *,
@@ -137,6 +140,7 @@ class TunnelClientOpsMixin:
             timeout=max(self.timeout, timeout_ms / 1000.0 + 15.0),
         )
 
+    # 通过 19000 底座读取指定 URL 作用域的浏览器 Cookie
     async def cookies(
         self,
         *,
@@ -152,6 +156,7 @@ class TunnelClientOpsMixin:
         )
         return await self._request("POST", "/api/v1/page/cookies", json_body=payload)
 
+    # 通过 19000 底座在目标页面按序执行批量 DOM 交互动作
     async def interact(
         self,
         *,
@@ -186,18 +191,22 @@ class TunnelClientOpsMixin:
             timeout=http_timeout or max(self.timeout, timeout_ms / 1000.0 + 20.0),
         )
 
+    # 获取 19000 底座的完整统一调试诊断快照
     async def debug_overview(self, *, error_limit: int = 30) -> dict[str, Any]:
         return await self._request("GET", "/api/v1/debug", params={"error_limit": error_limit})
 
+    # 列出 19000 底座当前托管的自建标签页清单
     async def list_tabs(self, *, namespace: str | None = None) -> dict[str, Any]:
         params = {"namespace": namespace} if namespace else None
         return await self._request("GET", "/api/v1/debug/tabs", params=params)
 
+    # 手动复位指定命名空间的防踢循环熔断器
     async def reset_breaker(self, *, namespace: str = "boss") -> dict[str, Any]:
         return await self._request(
             "POST", "/api/v1/debug/reset-breaker", json_body={"namespace": namespace}
         )
 
+    # 通过 19000 底座对指定源站发起只读连通性探活
     async def probe_origin(self, *, url: str, namespace: str = "debug") -> dict[str, Any]:
         return await self._request(
             "POST", "/api/v1/debug/probe", json_body={"url": url, "namespace": namespace}

@@ -218,6 +218,7 @@ async def interact_on_page(
         pending_capture_tasks: list[asyncio.Task[Any]] = []
         patterns = [p for p in (capture_url_patterns or []) if p]
 
+        # 监听页面响应事件并按 URL 规则过滤收集目标接口负载
         def _on_response(resp: Any) -> None:
             if len(captured_responses) >= 20:
                 return
@@ -225,6 +226,7 @@ async def interact_on_page(
             if not any(pat in resp_url for pat in patterns):
                 return
 
+            # 异步读取匹配响应的状态码与正文并写入捕获列表
             async def _collect() -> None:
                 with suppress(Exception):
                     status = int(getattr(resp, "status", 0) or 0)

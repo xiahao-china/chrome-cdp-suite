@@ -115,6 +115,7 @@ class BossDriver:
             request_sent=True,
         )
 
+    # 根据风控检测结果字典触发本地风控锁并阻断后续请求
     async def _trip_risk_from_dict(self, risk_info: dict[str, Any]) -> None:
         await self._trip_risk_lock(
             reason=risk_info["reason"],
@@ -180,6 +181,7 @@ class BossDriver:
         target_page = int(form_data.get("page") or 1)
         query_kw = str(form_data.get("query") or "").strip()
 
+        # 执行 BOSS 职位搜索页加载与接口捕获
         async def _execute() -> dict[str, Any]:
             return await execute_search_page(
                 browser=self.browser,
@@ -204,6 +206,7 @@ class BossDriver:
     ) -> dict[str, Any]:
         raise_if_locked(self.data_dir)
 
+        # 执行搜索结果卡片点击并捕获 card.json 详情响应
         async def _execute() -> dict[str, Any]:
             return await execute_card_click(
                 browser=self.browser,
@@ -228,6 +231,7 @@ class BossDriver:
     ) -> dict[str, Any]:
         raise_if_locked(self.data_dir)
 
+        # 执行职位详情页直接打开并提取完整 JD 数据
         async def _execute() -> dict[str, Any]:
             return await execute_detail_page(
                 browser=self.browser,

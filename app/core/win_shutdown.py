@@ -48,6 +48,7 @@ def register_shutdown_hook(callback: Callable[[], None]) -> None:
         if sys.platform == "win32" and _CONSOLE_HANDLER_REF is None:
             handler_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)
 
+            # Win32 控制台退出/关机事件回调函数，触发已注册的清理钩子
             @handler_type
             def _ctrl_handler(ctrl_type: int) -> bool:
                 if ctrl_type in (
