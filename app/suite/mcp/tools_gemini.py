@@ -8,7 +8,7 @@ from mcp.server.mcpserver import MCPServer
 
 from app.core.config import settings
 from app.suite.mcp.server import SuiteMcpServices, call_http_tool, require_svc
-from app.suite.modules.gemini.schemas import (
+from app.suite.modules.gemini.api.schemas import (
     ChatMode,
     ResultMode,
     SessionAction,

@@ -16,19 +16,19 @@ from app.core.security import BearerAuthASGIMiddleware, LocalOnlyMiddleware, ver
 from app.suite.client.tunnel_adapters import BossTunnelBrowserManager, GeminiTunnelBrowserManager
 from app.suite.client.tunnel_client import TunnelClient, TunnelClientError
 from app.suite.mcp import SuiteMcpServices, build_suite_mcp, build_suite_mcp_app
-from app.suite.modules.boss.driver import BossDriver
-from app.suite.modules.boss.router import router as boss_router
-from app.suite.modules.boss.service import BossService
-from app.suite.modules.boss.throttle import RequestThrottle
-from app.suite.modules.gemini.db import init_db
-from app.suite.modules.gemini.router import router as gemini_router
-from app.suite.modules.gemini.session_service import SessionService
-from app.suite.modules.gemini.task_queue import TaskQueue
-from app.suite.modules.gemini.task_runner import TaskRunner
-from app.suite.modules.gemini.task_service import TaskService
-from app.suite.modules.taobao.dom_service import TaobaoDomService
-from app.suite.modules.taobao.media_service import TaobaoMediaService
-from app.suite.modules.taobao.router import router as taobao_router
+from app.suite.modules.boss.api.router import router as boss_router
+from app.suite.modules.boss.driver.driver import BossDriver
+from app.suite.modules.boss.risk.throttle import RequestThrottle
+from app.suite.modules.boss.service.service import BossService
+from app.suite.modules.gemini.api.router import router as gemini_router
+from app.suite.modules.gemini.service.session_service import SessionService
+from app.suite.modules.gemini.service.task_queue import TaskQueue
+from app.suite.modules.gemini.service.task_runner import TaskRunner
+from app.suite.modules.gemini.service.task_service import TaskService
+from app.suite.modules.gemini.storage.db import init_db
+from app.suite.modules.taobao.api.router import router as taobao_router
+from app.suite.modules.taobao.dom.dom_service import TaobaoDomService
+from app.suite.modules.taobao.media.media_service import TaobaoMediaService
 from app.tunnel.schemas.tunnel import ProbeOriginRequest, ResetBreakerRequest
 
 

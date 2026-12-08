@@ -7,7 +7,7 @@ from typing import Any
 from mcp.server.mcpserver import MCPServer
 
 from app.suite.mcp.server import SuiteMcpServices, call_http_tool, require_svc
-from app.suite.modules.boss.schemas import JobDetailRequest, JobSearchRequest
+from app.suite.modules.boss.api.schemas import JobDetailRequest, JobSearchRequest
 
 
 # 向 MCPServer 注册 BOSS 直聘只读状态、搜索、详情与清锁 4 个工具

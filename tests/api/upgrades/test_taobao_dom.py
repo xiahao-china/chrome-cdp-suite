@@ -8,7 +8,7 @@ from pathlib import Path
 import httpx
 
 from app.suite.client.tunnel_client import TunnelClient
-from app.suite.modules.taobao.dom_service import TaobaoDomService
+from app.suite.modules.taobao.dom.dom_service import TaobaoDomService
 
 
 # 验证淘宝纯 Playwright DOM 服务执行搜词、SKU点击与加购
@@ -162,7 +162,7 @@ async def test_taobao_add_bag_selector_and_mcp_tool_error() -> None:
     from mcp.server.mcpserver.exceptions import ToolError
 
     from app.suite.mcp.server import call_http_tool
-    from app.suite.modules.taobao.dom_trade import _ADD_BAG_JS
+    from app.suite.modules.taobao.dom.dom_trade import _ADD_BAG_JS
 
     assert "div, span" in _ADD_BAG_JS
     assert "加入购物车" in _ADD_BAG_JS

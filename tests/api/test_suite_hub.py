@@ -240,7 +240,7 @@ async def test_gemini_session_history_and_close_contract(
 ) -> None:
     from types import SimpleNamespace
 
-    from app.suite.modules.gemini.schemas import SessionActionResponse, SessionInfo
+    from app.suite.modules.gemini.api.schemas import SessionActionResponse, SessionInfo
 
     monkeypatch.setattr(settings, "api_token", None)
     monkeypatch.setattr(settings, "data_dir", str(tmp_path / "data"))
