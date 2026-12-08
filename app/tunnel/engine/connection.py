@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import time
 from collections.abc import Callable
 from contextlib import suppress
 from typing import Any
@@ -186,14 +188,60 @@ async def connect_cdp(
             await reset_cdp_download_behavior(browser)
 
 
-# 在当前已打开的 Chrome 窗口中创建新标签页（不再新建独立窗口）
+# 在当前已打开的 Chrome 窗口中后台静默创建新标签页（不抢焦点、不新建独立窗口）
 def make_page_factory(engine: Any, pool: NamespacePool):
-    # 在当前活跃 Chrome 窗口中新建标签页并登记到自动化页列表
+    # 通过 CDP background=True 在当前窗口后台新建标签页，并开启页面级虚拟焦点防节流
     async def _factory(ctx: Any) -> Any:
         engine._automation_pages = [
             p for p in engine._automation_pages if not getattr(p, "is_closed", lambda: True)()
         ]
-        page = await ctx.new_page()
+        page: Any = None
+        if (
+            not engine.cfg.ui_bring_to_front
+            and engine._browser is not None
+            and hasattr(engine._browser, "new_browser_cdp_session")
+        ):
+            cdp = None
+            try:
+                before_ids = {id(p) for p in getattr(ctx, "pages", [])}
+                cdp = await engine._browser.new_browser_cdp_session()
+                res = await cdp.send(
+                    "Target.createTarget",
+                    {"url": "about:blank", "background": True},
+                )
+                if isinstance(res, dict) and res.get("targetId"):
+                    deadline = time.monotonic() + 2.5
+                    while time.monotonic() < deadline:
+                        for cand in getattr(ctx, "pages", []):
+                            if id(cand) not in before_ids:
+                                page = cand
+                                break
+                        if page is not None:
+                            break
+                        await asyncio.sleep(0.05)
+            except Exception:
+                page = None
+            finally:
+                if cdp is not None:
+                    with suppress(Exception):
+                        await cdp.detach()
+
+        if page is None:
+            page = await ctx.new_page()
+
+        # 开启页面级虚拟焦点（不抢占真实窗口/标签页），防止 Chrome 对后台标签页做渲染节流
+        if not engine.cfg.ui_bring_to_front and hasattr(ctx, "new_cdp_session"):
+            page_cdp = None
+            try:
+                page_cdp = await ctx.new_cdp_session(page)
+                await page_cdp.send("Emulation.setFocusEmulationEnabled", {"enabled": True})
+            except Exception:
+                pass
+            finally:
+                if page_cdp is not None:
+                    with suppress(Exception):
+                        await page_cdp.detach()
+
         engine._automation_pages.append(page)
         if engine.cfg.ui_bring_to_front and hasattr(page, "bring_to_front"):
             with suppress(Exception):

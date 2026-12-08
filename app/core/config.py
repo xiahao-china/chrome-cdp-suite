@@ -76,7 +76,7 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("CDP_TUNNEL_DEDICATED_WINDOW", "DEDICATED_WINDOW"),
     )
     ui_bring_to_front: bool = Field(
-        default=True,
+        default=False,
         validation_alias=AliasChoices("CDP_TUNNEL_UI_BRING_TO_FRONT", "UI_BRING_TO_FRONT"),
     )
 

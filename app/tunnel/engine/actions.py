@@ -22,6 +22,7 @@ async def _execute_action_step(
     *,
     timeout_ms: int,
     allowed_download_root: Path,
+    allow_bring_to_front: bool = False,
 ) -> dict[str, Any]:
     kind = str(action.get("type") or "").strip().lower()
     selector = action.get("selector")
@@ -37,9 +38,10 @@ async def _execute_action_step(
         return {"step": idx, "type": kind, "url": str(page.url or "")}
 
     if kind == "bring_to_front":
-        if hasattr(page, "bring_to_front"):
+        if allow_bring_to_front and hasattr(page, "bring_to_front"):
             await page.bring_to_front()
-        return {"step": idx, "type": kind}
+            return {"step": idx, "type": kind}
+        return {"step": idx, "type": kind, "skipped": True}
 
     if kind == "sleep":
         ms = max(0, min(30000, int(action.get("ms") or 300)))
@@ -209,9 +211,8 @@ async def interact_on_page(
             )
 
         page = entry.page
-        want_front = bring_to_front or (
-            pool.policy.separate_window and engine.cfg.ui_bring_to_front
-        )
+        allow_front = bool(engine.cfg.ui_bring_to_front)
+        want_front = allow_front and (bring_to_front or pool.policy.separate_window)
         if want_front and hasattr(page, "bring_to_front"):
             with suppress(Exception):
                 await page.bring_to_front()
@@ -260,6 +261,7 @@ async def interact_on_page(
                     action,
                     timeout_ms=timeout_ms,
                     allowed_download_root=allowed_download_root,
+                    allow_bring_to_front=allow_front,
                 )
                 results.append(step_res)
         finally:
