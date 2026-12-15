@@ -16,6 +16,9 @@ from app.tunnel.engine.download_fs import (
     _INCOMPLETE_SUFFIXES,
     _has_incomplete_sibling,
     is_valid_uuid,
+    resolve_chrome_download_dir,
+    snapshot_download_dir,
+    wait_for_new_native_download,
     wait_for_stable_file,
 )
 
@@ -74,12 +77,28 @@ async def reset_cdp_download_behavior(target: Any) -> None:
                     await cdp.detach()
 
 
-# 作用域隔离的 CDP 下载会话：下载前定向到专属临时目录，退出时强制恢复默认下载行为
+# 作用域隔离的下载会话：
+# - 默认 allow_cdp_override=False：绝不发送 Browser.setDownloadBehavior，避免 Chromium
+#   DevToolsDownloadManagerDelegate 接管日常 Chrome 导致打开下载项/查看文件夹无响应；
+#   改由监听 Chrome 原生下载目录捕获新文件。
+# - 仅显式开启 allow_cdp_override=True 时才临时接管 CDP 下载并退出恢复 default。
 class ScopedCdpDownloadSession:
-    # 初始化作用域化 CDP 下载会话与轮询间隔
-    def __init__(self, page: Any, *, poll_interval: float = 0.15) -> None:
+    # 初始化作用域化下载会话、轮询间隔与可选原生下载目录监听
+    def __init__(
+        self,
+        page: Any,
+        *,
+        poll_interval: float = 0.15,
+        allow_cdp_override: bool = False,
+        native_download_dir: Path | None = None,
+        chrome_user_data_dir: str | None = None,
+    ) -> None:
         self._page = page
         self._poll_interval = poll_interval
+        self._allow_cdp_override = bool(allow_cdp_override)
+        self._explicit_native_dir = native_download_dir
+        self._chrome_user_data_dir = chrome_user_data_dir
+        self._native_download_dir: Path | None = None
         self._cdp: Any = None
         self._cdp_active = False
         self._staging_dir: Path | None = None
@@ -87,21 +106,35 @@ class ScopedCdpDownloadSession:
         self._consumed_guids: set[str] = set()
         self._file_started_at: float = 0.0
         self._pre_existing_staging_names: set[str] = set()
+        self._pre_existing_native: dict[str, tuple[int, int]] = {}
 
     # 返回当前 CDP 下载拦截通道是否已激活
     @property
     def cdp_active(self) -> bool:
         return self._cdp_active
 
+    # 返回当前监听的 Chrome 原生下载目录（未开启 CDP 接管时有效）
+    @property
+    def native_download_dir(self) -> Path | None:
+        return self._native_download_dir
+
     # 返回当前单文件下载开始的 Unix 时间戳
     @property
     def file_started_at(self) -> float:
         return self._file_started_at
 
-    # 进入下载上下文：加锁、建临时暂存目录并启用 CDP 下载拦截
+    # 进入下载上下文：加锁；默认仅解析原生下载目录，不触发 Browser.setDownloadBehavior
     async def __aenter__(self) -> ScopedCdpDownloadSession:
         await _CDP_DOWNLOAD_LOCK.acquire()
         try:
+            if not self._allow_cdp_override:
+                self._native_download_dir = (
+                    self._explicit_native_dir
+                    if self._explicit_native_dir is not None
+                    else resolve_chrome_download_dir(self._chrome_user_data_dir)
+                )
+                return self
+
             self._staging_dir = Path(tempfile.mkdtemp(prefix="cdp-tunnel-dl-"))
             cdp = await open_cdp_session(self._page)
             if cdp is not None:
@@ -175,13 +208,26 @@ class ScopedCdpDownloadSession:
         if ev.state in ("completed", "canceled"):
             ev.done_event.set()
 
-    # 记录单个文件点击下载前的暂存目录基线快照
+    # 记录单个文件点击下载前的暂存目录与原生下载目录基线快照
     def begin_file(self) -> None:
         self._file_started_at = time.time()
         self._pre_existing_staging_names = set()
         if self._staging_dir is not None and self._staging_dir.is_dir():
             with suppress(OSError):
                 self._pre_existing_staging_names = {p.name for p in self._staging_dir.iterdir()}
+        self._pre_existing_native = snapshot_download_dir(self._native_download_dir)
+
+    # 轮询等待 Chrome 原生下载目录出现新落盘的完整文件（不依赖 Browser.setDownloadBehavior）
+    async def wait_native_file(self, *, timeout: float) -> Path | None:
+        if self._native_download_dir is None:
+            return None
+        return await wait_for_new_native_download(
+            self._native_download_dir,
+            pre_existing=self._pre_existing_native,
+            started_at=self._file_started_at or time.time(),
+            timeout=timeout,
+            poll_interval=self._poll_interval,
+        )
 
     # 为 Playwright Download 对象匹配对应的未消费 CDP 下载事件
     def match_event(self, dl: Any) -> _CdpDownloadEvent | None:

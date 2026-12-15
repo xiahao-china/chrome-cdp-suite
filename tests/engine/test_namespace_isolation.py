@@ -184,7 +184,7 @@ async def test_throttle_post_completion_and_connect_resets_download_behavior(
     await th.wait_before_request(weight=1)
     assert sleeps == [4.0, 20.0]
 
-    # 验证 connect_cdp 建立连接后立即将 Browser.setDownloadBehavior 重置为 default
+    # 验证 connect_cdp 优先以 no_defaults=True 建立连接，且全程不触发 Browser.setDownloadBehavior
     cdp_calls: list[tuple[str, dict]] = []
 
     class _CdpStub:
@@ -206,12 +206,37 @@ async def test_throttle_post_completion_and_connect_resets_download_behavior(
     )
     orig_connect = runtime.chromium.connect_over_cdp
 
-    async def _connect_with_cdp(target: str, timeout: float = 30000):
-        b = await orig_connect(target, timeout=timeout)
+    async def _connect_with_cdp(
+        target: str, timeout: float = 30000, no_defaults: bool | None = None
+    ):
+        b = await orig_connect(target, timeout=timeout, no_defaults=no_defaults)
         b.new_browser_cdp_session = lambda: asyncio.sleep(0, result=_CdpStub())
         return b
 
     runtime.chromium.connect_over_cdp = _connect_with_cdp
     await engine.connect()
-    assert ("Browser.setDownloadBehavior", {"behavior": "default"}) in cdp_calls
+    assert runtime.connect_kwargs[-1]["no_defaults"] is True
+    assert cdp_calls == []
+    await engine.close()
+    assert cdp_calls == []
+
+    # 兼容验证：当旧版驱动不支持 no_defaults 参数（抛 TypeError）时，回退重置为 default
+    legacy_calls: list[tuple[str, dict]] = []
+
+    class _LegacyCdpStub:
+        async def send(self, method: str, params: dict | None = None) -> dict:
+            legacy_calls.append((method, dict(params or {})))
+            return {}
+
+        async def detach(self) -> None:
+            pass
+
+    async def _legacy_connect(target: str, timeout: float = 30000):
+        b = await orig_connect(target, timeout=timeout)
+        b.new_browser_cdp_session = lambda: asyncio.sleep(0, result=_LegacyCdpStub())
+        return b
+
+    runtime.chromium.connect_over_cdp = _legacy_connect
+    await engine.connect()
+    assert ("Browser.setDownloadBehavior", {"behavior": "default"}) in legacy_calls
     await engine.close()

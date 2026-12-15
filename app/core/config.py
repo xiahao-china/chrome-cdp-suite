@@ -79,6 +79,15 @@ class Settings(BaseSettings):
         default=False,
         validation_alias=AliasChoices("CDP_TUNNEL_UI_BRING_TO_FRONT", "UI_BRING_TO_FRONT"),
     )
+    # 是否允许通过 CDP Browser.setDownloadBehavior 临时接管下载（默认关闭，避免触发 Chromium
+    # DevToolsDownloadManagerDelegate 接管导致日常 Chrome 无法打开下载项或“在文件夹中显示”卡死）
+    allow_cdp_download_override: bool = Field(
+        default=False,
+        validation_alias=AliasChoices(
+            "CDP_TUNNEL_ALLOW_CDP_DOWNLOAD_OVERRIDE",
+            "ALLOW_CDP_DOWNLOAD_OVERRIDE",
+        ),
+    )
 
     # ── 淘宝命名空间（taobao）限速与换血配置 ──
     taobao_pace_min: float = Field(default=4.0, ge=0.0)

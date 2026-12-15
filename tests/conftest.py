@@ -232,6 +232,7 @@ class FakePlaywrightRuntime:
         self._browser_factory = browser_factory or FakeBrowser
         self.browsers: list[FakeBrowser] = []
         self.connect_calls: list[str] = []
+        self.connect_kwargs: list[dict[str, Any]] = []
         self.stop_count = 0
 
     @property
@@ -244,8 +245,14 @@ class FakePlaywrightRuntime:
     async def stop(self) -> None:
         self.stop_count += 1
 
-    async def connect_over_cdp(self, endpoint: str, timeout: float = 30000.0) -> FakeBrowser:
+    async def connect_over_cdp(
+        self,
+        endpoint: str,
+        timeout: float = 30000.0,
+        no_defaults: bool | None = None,
+    ) -> FakeBrowser:
         self.connect_calls.append(endpoint)
+        self.connect_kwargs.append({"timeout": timeout, "no_defaults": no_defaults})
         browser = self._browser_factory()
         self.browsers.append(browser)
         return browser

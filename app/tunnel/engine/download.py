@@ -19,6 +19,9 @@ from app.tunnel.engine.download_fs import (
     find_sibling_artifact,
     is_enoent_error,
     is_valid_uuid,
+    resolve_chrome_download_dir,
+    snapshot_download_dir,
+    wait_for_new_native_download,
     wait_for_stable_file,
 )
 
@@ -104,6 +107,9 @@ __all__ = [
     "is_valid_uuid",
     "open_cdp_session",
     "reset_cdp_download_behavior",
+    "resolve_chrome_download_dir",
     "save_download_resiliently",
+    "snapshot_download_dir",
+    "wait_for_new_native_download",
     "wait_for_stable_file",
 ]

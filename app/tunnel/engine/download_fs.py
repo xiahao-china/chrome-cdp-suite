@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
 import shutil
@@ -11,6 +12,8 @@ import time
 from contextlib import suppress
 from pathlib import Path
 from uuid import uuid4
+
+from app.tunnel.engine.cdp import default_chrome_user_data_dir
 
 # 严格匹配标准 UUID（v1-v5 通用 36 字符格式），杜绝路径穿越或误匹配普通文件
 _UUID_RE = re.compile(
@@ -23,8 +26,9 @@ _ARTIFACT_PATH_RE = re.compile(
     r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}))['\"]?"
 )
 
-# 浏览器未完成下载的常见临时后缀
+# 浏览器未完成下载的常见临时后缀与系统忽略文件
 _INCOMPLETE_SUFFIXES = (".crdownload", ".part", ".tmp")
+_IGNORED_NATIVE_FILENAMES = frozenset({"desktop.ini", ".ds_store", "thumbs.db"})
 
 
 # 判断字符串是否为合法 UUID
@@ -233,6 +237,122 @@ async def find_sibling_artifact(
                 min_size=1,
                 poll_interval=poll_interval,
                 expected_size=expected_size,
+            )
+            if stable_size is not None:
+                return best_path
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        sleep_s = poll_interval if in_progress_seen else min(poll_interval, remaining)
+        await asyncio.sleep(min(sleep_s, remaining))
+
+
+# 解析日常 Chrome 原生下载目录（优先读当前 Profile Preferences，回退 ~/Downloads）
+def resolve_chrome_download_dir(chrome_user_data_dir: str | None = None) -> Path | None:
+    user_data = (
+        Path(chrome_user_data_dir).expanduser()
+        if chrome_user_data_dir
+        else default_chrome_user_data_dir()
+    )
+    profile_names: list[str] = []
+    local_state = user_data / "Local State"
+    if local_state.is_file():
+        with suppress(Exception):
+            data = json.loads(local_state.read_text(encoding="utf-8"))
+            last_used = str((data.get("profile") or {}).get("last_used") or "").strip()
+            if last_used:
+                profile_names.append(last_used)
+    if "Default" not in profile_names:
+        profile_names.append("Default")
+
+    for profile_name in profile_names:
+        prefs_path = user_data / profile_name / "Preferences"
+        if not prefs_path.is_file():
+            continue
+        with suppress(Exception):
+            prefs = json.loads(prefs_path.read_text(encoding="utf-8"))
+            raw_dir = str((prefs.get("download") or {}).get("default_directory") or "").strip()
+            if raw_dir:
+                cand = Path(raw_dir).expanduser()
+                if cand.is_dir():
+                    return cand
+
+    fallback = Path.home() / "Downloads"
+    return fallback if fallback.is_dir() else None
+
+
+# 对原生下载目录做文件基线快照，记录 name -> (mtime_ns, size)
+def snapshot_download_dir(download_dir: Path | None) -> dict[str, tuple[int, int]]:
+    if download_dir is None or not download_dir.is_dir():
+        return {}
+    snap: dict[str, tuple[int, int]] = {}
+    with suppress(OSError):
+        for p in download_dir.iterdir():
+            if p.name.lower() in _IGNORED_NATIVE_FILENAMES:
+                continue
+            if any(p.name.lower().endswith(s) for s in _INCOMPLETE_SUFFIXES):
+                continue
+            with suppress(OSError):
+                if not p.is_symlink() and p.is_file():
+                    st = p.stat()
+                    snap[p.name] = (st.st_mtime_ns, st.st_size)
+    return snap
+
+
+# 在不触发 CDP Browser.setDownloadBehavior 接管的前提下，轮询等待 Chrome 原生下载目录新落盘文件
+async def wait_for_new_native_download(
+    download_dir: Path,
+    *,
+    pre_existing: dict[str, tuple[int, int]],
+    started_at: float,
+    timeout: float,
+    poll_interval: float = 0.15,
+) -> Path | None:
+    if not download_dir.is_dir():
+        return None
+    deadline = time.monotonic() + max(0.2, timeout)
+    min_mtime = started_at - 2.0
+
+    while True:
+        candidates: list[tuple[int, Path]] = []
+        in_progress_seen = False
+        try:
+            entries = list(download_dir.iterdir())
+        except OSError:
+            entries = []
+
+        for p in entries:
+            lower_name = p.name.lower()
+            if lower_name in _IGNORED_NATIVE_FILENAMES:
+                continue
+            if any(lower_name.endswith(s) for s in _INCOMPLETE_SUFFIXES):
+                in_progress_seen = True
+                continue
+            if _has_incomplete_sibling(p):
+                in_progress_seen = True
+                continue
+            try:
+                if p.is_symlink() or not p.is_file():
+                    continue
+                st = p.stat()
+            except OSError:
+                continue
+            if st.st_size <= 0 or st.st_mtime < min_mtime:
+                continue
+            prev = pre_existing.get(p.name)
+            if prev is None or st.st_mtime_ns > prev[0]:
+                candidates.append((st.st_mtime_ns, p))
+
+        if candidates:
+            candidates.sort(key=lambda item: item[0], reverse=True)
+            best_path = candidates[0][1]
+            remaining = max(0.05, deadline - time.monotonic())
+            stable_size = await wait_for_stable_file(
+                best_path,
+                timeout=remaining,
+                min_size=1,
+                poll_interval=poll_interval,
             )
             if stable_size is not None:
                 return best_path

@@ -5,13 +5,118 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from app.tunnel.engine.download import ScopedCdpDownloadSession, save_download_resiliently
+from app.tunnel.engine.download import (
+    ScopedCdpDownloadSession,
+    atomic_copy_file,
+    save_download_resiliently,
+)
 from app.tunnel.engine.locators import resolve_action_locator, resolve_safe_download_path
+
+
+# 执行点击下载并安全落盘（默认监听 Chrome 原生下载目录，不触发 Browser.setDownloadBehavior）
+async def _perform_download_click(
+    page: Any,
+    target_loc: Any,
+    target_path: Path,
+    *,
+    act_timeout: int,
+    allow_cdp_download_override: bool = False,
+    chrome_user_data_dir: str | None = None,
+    on_cdp_override_used: Callable[[], None] | None = None,
+) -> tuple[str, int]:
+    dl_timeout_s = max(5.0, act_timeout / 1000.0)
+    async with ScopedCdpDownloadSession(
+        page,
+        allow_cdp_override=allow_cdp_download_override,
+        chrome_user_data_dir=chrome_user_data_dir,
+    ) as dl_session:
+        if dl_session.cdp_active and on_cdp_override_used is not None:
+            on_cdp_override_used()
+        dl_session.begin_file()
+
+        if dl_session.cdp_active or not (
+            hasattr(page, "on") and hasattr(page, "remove_listener")
+        ):
+            async with page.expect_download(timeout=act_timeout) as dl_info:
+                await target_loc.click(timeout=act_timeout)
+            dl = await dl_info.value
+            size = await save_download_resiliently(
+                dl,
+                target_path,
+                session=dl_session,
+                timeout=dl_timeout_s,
+            )
+            return str(getattr(dl, "suggested_filename", "") or ""), size
+
+        pw_downloads: list[Any] = []
+        pw_event = asyncio.Event()
+
+        def _on_pw_download(dl_obj: Any) -> None:
+            if not pw_downloads:
+                pw_downloads.append(dl_obj)
+                pw_event.set()
+
+        page.on("download", _on_pw_download)
+        try:
+            await target_loc.click(timeout=act_timeout)
+            pw_wait = asyncio.create_task(pw_event.wait())
+            native_wait = asyncio.create_task(dl_session.wait_native_file(timeout=dl_timeout_s))
+            try:
+                done, pending = await asyncio.wait(
+                    {pw_wait, native_wait},
+                    timeout=dl_timeout_s,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if native_wait in done and native_wait.result() is None and pw_wait in pending:
+                    more_done, pending = await asyncio.wait(
+                        {pw_wait}, timeout=max(0.1, dl_timeout_s)
+                    )
+                    done |= more_done
+                for task in pending:
+                    task.cancel()
+                    with suppress(asyncio.CancelledError, Exception):
+                        await task
+            except Exception:
+                for task in (pw_wait, native_wait):
+                    if not task.done():
+                        task.cancel()
+                        with suppress(asyncio.CancelledError, Exception):
+                            await task
+                raise
+
+            if pw_downloads:
+                dl = pw_downloads[0]
+                size = await save_download_resiliently(
+                    dl,
+                    target_path,
+                    session=dl_session,
+                    timeout=dl_timeout_s,
+                )
+                return str(getattr(dl, "suggested_filename", "") or ""), size
+
+            native_file = (
+                native_wait.result()
+                if native_wait.done() and not native_wait.cancelled()
+                else None
+            )
+            if native_file is not None:
+                size = atomic_copy_file(native_file, target_path)
+                return native_file.name, size
+
+            raise TimeoutError(
+                f"等待浏览器下载文件超时（{dl_timeout_s:.1f}s）；"
+                "当前默认禁用 CDP 下载接管以保护日常 Chrome，如浏览器开启了“下载前询问保存位置”，"
+                "请关闭该选项或在 .env 中设置 CDP_TUNNEL_ALLOW_CDP_DOWNLOAD_OVERRIDE=true。"
+            )
+        finally:
+            with suppress(Exception):
+                page.remove_listener("download", _on_pw_download)
 
 
 # 执行单步交互动作并返回结构化结果
@@ -23,6 +128,9 @@ async def _execute_action_step(
     timeout_ms: int,
     allowed_download_root: Path,
     allow_bring_to_front: bool = False,
+    allow_cdp_download_override: bool = False,
+    chrome_user_data_dir: str | None = None,
+    on_cdp_override_used: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     kind = str(action.get("type") or "").strip().lower()
     selector = action.get("selector")
@@ -146,23 +254,21 @@ async def _execute_action_step(
             save_rel = f"dl_{int(time.time() * 1000)}_{uuid4().hex[:6]}.bin"
         target_path = resolve_safe_download_path(save_rel, allowed_download_root)
         target_loc = resolve_action_locator(page, action, default_first=True)
-        async with ScopedCdpDownloadSession(page) as dl_session:
-            dl_session.begin_file()
-            async with page.expect_download(timeout=act_timeout) as dl_info:
-                await target_loc.click(timeout=act_timeout)
-            dl = await dl_info.value
-            size = await save_download_resiliently(
-                dl,
-                target_path,
-                session=dl_session,
-                timeout=max(5.0, act_timeout / 1000.0),
-            )
+        suggested_name, size = await _perform_download_click(
+            page,
+            target_loc,
+            target_path,
+            act_timeout=act_timeout,
+            allow_cdp_download_override=allow_cdp_download_override,
+            chrome_user_data_dir=chrome_user_data_dir,
+            on_cdp_override_used=on_cdp_override_used,
+        )
         return {
             "step": idx,
             "type": kind,
             "selector": selector,
             "saved_path": str(target_path),
-            "suggested_filename": str(getattr(dl, "suggested_filename", "") or ""),
+            "suggested_filename": suggested_name,
             "size_bytes": size,
         }
 
@@ -253,6 +359,12 @@ async def interact_on_page(
             page.on("response", _on_response)
             listener_attached = True
 
+        allow_cdp_dl = bool(getattr(engine.cfg, "allow_cdp_download_override", False))
+        chrome_data_dir = getattr(engine.cfg, "chrome_user_data_dir", None)
+
+        def _mark_cdp_dl_touched() -> None:
+            engine._cdp_download_behavior_touched = True
+
         try:
             for idx, action in enumerate(actions):
                 step_res = await _execute_action_step(
@@ -262,6 +374,9 @@ async def interact_on_page(
                     timeout_ms=timeout_ms,
                     allowed_download_root=allowed_download_root,
                     allow_bring_to_front=allow_front,
+                    allow_cdp_download_override=allow_cdp_dl,
+                    chrome_user_data_dir=chrome_data_dir,
+                    on_cdp_override_used=_mark_cdp_dl_touched,
                 )
                 results.append(step_res)
         finally:

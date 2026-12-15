@@ -63,6 +63,7 @@ class TunnelEngine:
         self._connected = False
         self._ever_connected = False
         self._reconnect_count = 0
+        self._cdp_download_behavior_touched = False
         self._connect_lock = asyncio.Lock()
         self._automation_pages: list[Any] = []
 

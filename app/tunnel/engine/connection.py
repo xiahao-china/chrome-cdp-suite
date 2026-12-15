@@ -121,8 +121,9 @@ def is_browser_connected(connected_flag: bool, browser: Any) -> bool:
 # 清理失效连接状态与 Patchright driver；绝不调用 browser.close() 以免关闭用户 Chrome
 async def detach_without_closing_browser(engine: Any, *, close_owned_tabs: bool) -> None:
     if close_owned_tabs:
-        with suppress(Exception):
-            await reset_cdp_download_behavior(engine._browser)
+        if getattr(engine, "_cdp_download_behavior_touched", False):
+            with suppress(Exception):
+                await reset_cdp_download_behavior(engine._browser)
         with suppress(Exception):
             await engine.close_owned_tabs()
     else:
@@ -132,6 +133,7 @@ async def detach_without_closing_browser(engine: Any, *, close_owned_tabs: bool)
     engine._automation_pages.clear()
     engine._browser = None
     engine._connected = False
+    engine._cdp_download_behavior_touched = False
     pw, engine._pw = engine._pw, None
     if pw is not None:
         with suppress(Exception):
@@ -159,8 +161,18 @@ async def connect_cdp(
             else engine.cfg.cdp_connect_timeout_ms
         )
         pw = await async_pw_factory().start()
+        used_no_defaults = False
         try:
-            browser = await pw.chromium.connect_over_cdp(target, timeout=timeout_ms)
+            # 显式开启 no_defaults=True：禁止 Patchright 附着日常 Chrome 时发送
+            # Browser.setDownloadBehavior(allowAndName) 接管默认 DownloadManagerDelegate，
+            # 避免 OpenDownload / ShowDownloadInShell 无法转发导致打开下载或查看文件夹无响应。
+            try:
+                browser = await pw.chromium.connect_over_cdp(
+                    target, timeout=timeout_ms, no_defaults=True
+                )
+                used_no_defaults = True
+            except TypeError:
+                browser = await pw.chromium.connect_over_cdp(target, timeout=timeout_ms)
             contexts = getattr(browser, "contexts", None) or []
             if not contexts:
                 raise RuntimeError("已连接 Chrome CDP，但未发现任何可用 BrowserContext")
@@ -179,13 +191,14 @@ async def connect_cdp(
         engine._pw = pw
         engine._browser = browser
         engine._connected = True
+        engine._cdp_download_behavior_touched = not used_no_defaults
         if engine._ever_connected and is_reconnect:
             engine._reconnect_count += 1
         engine._ever_connected = True
-        # Patchright connect_over_cdp 默认会将 Chrome 下载行为设为 allowAndName（无后缀 UUID），
-        # 立即恢复为 default 以免影响手动下载；自动化下载由 ScopedCdpDownloadSession 临时接管。
-        with suppress(Exception):
-            await reset_cdp_download_behavior(browser)
+        # 仅当旧版驱动不支持 no_defaults 被动触发了 allowAndName 时，才兜底重置为 default
+        if not used_no_defaults:
+            with suppress(Exception):
+                await reset_cdp_download_behavior(browser)
 
 
 # 在当前已打开的 Chrome 窗口中后台静默创建新标签页（不抢焦点、不新建独立窗口）
